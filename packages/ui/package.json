@@ -1,8 +1,11 @@
 {
 	"name": "@llmbench/ui",
-	"version": "1.0.4",
+	"version": "1.1.0",
 	"description": "UI component library for LLMBench dashboard",
 	"type": "module",
+	"engines": {
+		"node": ">=20"
+	},
 	"license": "Apache-2.0",
 	"repository": {
 		"type": "git",
@@ -15,7 +18,7 @@
 	"homepage": "https://github.com/dfbustosus/llmbench#readme",
 	"main": "./dist/index.js",
 	"types": "./dist/index.d.ts",
-	"sideEffects": false,
+	"sideEffects": ["*.css"],
 	"files": [
 		"dist",
 		"src/globals.css"
