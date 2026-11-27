@@ -1,4 +1,4 @@
-import type { EvalResult } from "@llmbench/types";
+import type { EvalResult, ToolCall } from "@llmbench/types";
 import { eq } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import type { LLMBenchDB } from "../client.js";
@@ -12,6 +12,7 @@ export class EvalResultRepository {
 		runId: string;
 		testCaseId: string;
 		providerId: string;
+		trialIndex?: number;
 		input: string;
 		output: string;
 		expected: string;
@@ -22,7 +23,7 @@ export class EvalResultRepository {
 		outputTokens: number;
 		totalTokens: number;
 		cost?: number;
-		toolCalls?: unknown;
+		toolCalls?: ToolCall[];
 		rawResponse?: unknown;
 	}): Promise<EvalResult> {
 		const now = new Date().toISOString();
@@ -31,6 +32,7 @@ export class EvalResultRepository {
 			runId: data.runId,
 			testCaseId: data.testCaseId,
 			providerId: data.providerId,
+			trialIndex: data.trialIndex ?? 0,
 			input: data.input,
 			output: data.output,
 			expected: data.expected,
@@ -53,6 +55,7 @@ export class EvalResultRepository {
 			runId: record.runId,
 			testCaseId: record.testCaseId,
 			providerId: record.providerId,
+			trialIndex: record.trialIndex,
 			input: record.input,
 			output: record.output,
 			expected: record.expected,
@@ -65,7 +68,7 @@ export class EvalResultRepository {
 				totalTokens: record.totalTokens,
 			},
 			cost: record.cost ?? undefined,
-			toolCalls: data.toolCalls as EvalResult["toolCalls"],
+			toolCalls: data.toolCalls,
 			rawResponse: data.rawResponse,
 			createdAt: record.createdAt,
 		};
@@ -97,6 +100,7 @@ export class EvalResultRepository {
 			runId: row.runId,
 			testCaseId: row.testCaseId,
 			providerId: row.providerId,
+			trialIndex: row.trialIndex,
 			input: row.input,
 			output: row.output,
 			expected: row.expected,
