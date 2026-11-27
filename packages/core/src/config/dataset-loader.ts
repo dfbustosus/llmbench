@@ -1,7 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { extname, resolve } from "node:path";
-import type { TestCaseAssertion } from "@llmbench/types";
+import type { ScorerType, TestCaseAssertion } from "@llmbench/types";
 import { parse as parseYaml } from "yaml";
+import { INLINE_SCORER_TYPES } from "../engine/scorer-utils.js";
 
 const YAML_EXTENSIONS = new Set([".yaml", ".yml"]);
 
@@ -19,22 +20,6 @@ export interface DatasetTestCase {
 	tags?: string[];
 	assert?: TestCaseAssertion[];
 }
-
-const VALID_ASSERTION_TYPES = new Set([
-	"exact-match",
-	"contains",
-	"regex",
-	"json-match",
-	"json-schema",
-	"cosine-similarity",
-	"levenshtein",
-	"bleu",
-	"rouge",
-	"embedding-similarity",
-	"llm-judge",
-	"composite",
-	"custom",
-]);
 
 export function loadDataset(datasetPath: string): DatasetFile {
 	const absolutePath = resolve(datasetPath);
@@ -138,9 +123,9 @@ function validateAssertion(assertion: unknown, testIndex: number, assertIndex: n
 	if (typeof a.type !== "string" || !a.type) {
 		throw new Error(`${path}.type must be a non-empty string`);
 	}
-	if (!VALID_ASSERTION_TYPES.has(a.type)) {
+	if (!INLINE_SCORER_TYPES.has(a.type as ScorerType)) {
 		throw new Error(
-			`${path}.type "${a.type}" is not valid. Valid types: ${[...VALID_ASSERTION_TYPES].join(", ")}`,
+			`${path}.type "${a.type}" is not valid. Valid types: ${[...INLINE_SCORER_TYPES].join(", ")}`,
 		);
 	}
 	if (typeof a.value !== "string") {
