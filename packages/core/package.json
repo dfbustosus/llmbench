@@ -79,7 +79,6 @@
 		"@llmbench/types": "workspace:*",
 		"ajv": "^8.20.0",
 		"aws4fetch": "^1.0.20",
-		"nanoid": "^5.1.11",
 		"yaml": "^2.9.0"
 	},
 	"devDependencies": {
