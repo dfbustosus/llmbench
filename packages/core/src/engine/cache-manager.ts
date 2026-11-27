@@ -17,8 +17,9 @@ export class CacheManager {
 		model: string,
 		input: string | ChatMessage[],
 		config?: Partial<ProviderConfig>,
+		trialIndex?: number,
 	): string {
-		const keyData = {
+		const keyData: Record<string, unknown> = {
 			providerId,
 			model,
 			input,
@@ -35,6 +36,10 @@ export class CacheManager {
 			// Intentionally excludes `stream` — same prompt produces same output regardless
 		};
 
+		if (trialIndex !== undefined && trialIndex > 0) {
+			keyData.trialIndex = trialIndex;
+		}
+
 		return createHash("sha256").update(JSON.stringify(keyData)).digest("hex");
 	}
 
@@ -43,8 +48,9 @@ export class CacheManager {
 		model: string,
 		input: string | ChatMessage[],
 		config?: Partial<ProviderConfig>,
+		trialIndex?: number,
 	): Promise<ProviderResponse | null> {
-		const key = this.computeKey(providerId, model, input, config);
+		const key = this.computeKey(providerId, model, input, config, trialIndex);
 		const entry = await this.repo.findByKey(key);
 
 		if (!entry) return null;
@@ -71,11 +77,12 @@ export class CacheManager {
 		input: string | ChatMessage[],
 		config: Partial<ProviderConfig> | undefined,
 		response: ProviderResponse,
+		trialIndex?: number,
 	): Promise<void> {
-		const key = this.computeKey(providerId, model, input, config);
+		const key = this.computeKey(providerId, model, input, config, trialIndex);
 
 		let expiresAt: string | undefined;
-		if (this.ttlHours) {
+		if (this.ttlHours !== undefined && Number.isFinite(this.ttlHours) && this.ttlHours > 0) {
 			const expires = new Date();
 			expires.setTime(expires.getTime() + this.ttlHours * 60 * 60 * 1000);
 			expiresAt = expires.toISOString();
