@@ -322,4 +322,49 @@ describe("validateConfig", () => {
 		};
 		expect(() => validateConfig(config)).not.toThrow();
 	});
+
+	it("should reject unknown scorer type", () => {
+		const config = {
+			projectName: "test",
+			providers: [{ type: "openai", name: "GPT", model: "gpt-4o" }],
+			scorers: [{ id: "bad", name: "Bad", type: "not-a-scorer" }],
+		};
+		expect(() => validateConfig(config)).toThrow("scorers[0].type must be one of");
+	});
+
+	it("should accept valid defaults.trials and defaults.passThreshold", () => {
+		const config = {
+			projectName: "test",
+			providers: [{ type: "openai", name: "GPT", model: "gpt-4o" }],
+			scorers: [{ id: "exact-match", name: "Exact Match", type: "exact-match" }],
+			defaults: { trials: 3, passThreshold: 0.8 },
+		};
+		expect(() => validateConfig(config)).not.toThrow();
+	});
+
+	it("should reject invalid defaults.trials", () => {
+		for (const trials of [0, -1, 1.5, "3"]) {
+			const config = {
+				projectName: "test",
+				providers: [{ type: "openai", name: "GPT", model: "gpt-4o" }],
+				scorers: [{ id: "exact-match", name: "Exact Match", type: "exact-match" }],
+				defaults: { trials },
+			};
+			expect(() => validateConfig(config)).toThrow("defaults.trials must be a positive integer");
+		}
+	});
+
+	it("should reject invalid defaults.passThreshold", () => {
+		for (const passThreshold of [-0.1, 1.1, Number.NaN, "0.5"]) {
+			const config = {
+				projectName: "test",
+				providers: [{ type: "openai", name: "GPT", model: "gpt-4o" }],
+				scorers: [{ id: "exact-match", name: "Exact Match", type: "exact-match" }],
+				defaults: { passThreshold },
+			};
+			expect(() => validateConfig(config)).toThrow(
+				"defaults.passThreshold must be a number between 0 and 1",
+			);
+		}
+	});
 });
