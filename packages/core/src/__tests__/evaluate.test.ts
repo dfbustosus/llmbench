@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { EvalEvent, ProviderConfig } from "@llmbench/types";
 import { describe, expect, it, vi } from "vitest";
 import type { CustomGenerateFn } from "../providers/custom-provider.js";
@@ -314,8 +317,8 @@ describe("evaluateQuick() SDK", () => {
 	it("should pass scorerOptions to RAG scorers via evaluate()", async () => {
 		// Mock judge provider that returns a faithfulness verdict
 		const judgeFn: CustomGenerateFn = async (input) => {
-			const text = typeof input === "string" ? input : "";
-			if (text.includes("Break the following text")) {
+			const text = typeof input === "string" ? input : input.map((m) => m.content).join("\n");
+			if (text.includes("factual claim extractor") || text.includes("Break the following text")) {
 				return {
 					output: JSON.stringify({ claims: ["Paris is the capital"] }),
 					latencyMs: 10,
@@ -362,5 +365,109 @@ describe("evaluateQuick() SDK", () => {
 		const faithScore = scores.find((s) => s.scorerType === "faithfulness");
 		expect(faithScore).toBeDefined();
 		expect(faithScore?.value).toBe(1);
+	});
+
+	it("should support multi-trial evaluation with pass@k, pass^k, and percentiles", async () => {
+		let call = 0;
+		const flakyFn: CustomGenerateFn = async () => {
+			call++;
+			// Pass on calls 1 and 3, fail on call 2 (2/3 pass rate)
+			const output = call === 2 ? "London" : "Paris";
+			return {
+				output,
+				latencyMs: call * 50,
+				timeToFirstTokenMs: call * 10,
+				tokenUsage: { inputTokens: 5, outputTokens: 3, totalTokens: 8 },
+			};
+		};
+
+		const result = await evaluate({
+			testCases: [{ input: "Capital of France?", expected: "Paris" }],
+			providers: [makeCustomConfig("FlakyLLM")],
+			scorers: [{ id: "exact-match", name: "Exact Match", type: "exact-match" }],
+			customProviders: new Map([["FlakyLLM", flakyFn]]),
+			trials: 3,
+			passThreshold: 0.5,
+			concurrency: 1,
+		});
+
+		expect(result.status).toBe("completed");
+		expect(result.summary.totalCases).toBe(3);
+		expect(result.results).toHaveLength(3);
+		expect(result.results.map((r) => r.result.trialIndex).sort()).toEqual([0, 1, 2]);
+		expect(result.run.config.trials).toBe(3);
+		expect(result.run.config.passThreshold).toBe(0.5);
+
+		// Latency & TTFT percentiles
+		expect(result.summary.latencyPercentiles).toBeDefined();
+		expect(result.summary.latencyPercentiles?.p50).toBeCloseTo(100, 6);
+		expect(result.summary.ttftPercentiles).toBeDefined();
+		expect(result.summary.ttftPercentiles?.p50).toBeCloseTo(20, 6);
+
+		// pass@k with n=3, c=2
+		expect(result.summary.passAtK).toBeDefined();
+		expect(result.summary.passAtK?.trials).toBe(3);
+		expect(result.summary.passAtK?.meanPassRate).toBeCloseTo(2 / 3, 6);
+		expect(result.summary.passAtK?.passAtK[1]).toBeCloseTo(2 / 3, 6);
+		expect(result.summary.passAtK?.passAtK[2]).toBe(1);
+		expect(result.summary.passAtK?.passAtK[3]).toBe(1);
+		// Exact unbiased pass^2 = C(2, 2) / C(3, 2) = 1/3
+		expect(result.summary.passAtK?.passPowerK[2]).toBeCloseTo(1 / 3, 6);
+	});
+
+	it("should safely default non-finite trials (NaN, Infinity) to 1 trial", async () => {
+		for (const badTrials of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+			const spyFn = vi.fn<CustomGenerateFn>(cannedGenerateFn);
+			const result = await evaluate({
+				testCases: [{ input: "What is the capital of France?", expected: "Paris" }],
+				providers: [makeCustomConfig("SafeTrialsLLM")],
+				scorers: [{ id: "exact-match", name: "Exact Match", type: "exact-match" }],
+				customProviders: new Map([["SafeTrialsLLM", spyFn]]),
+				trials: badTrials,
+			});
+
+			expect(result.status).toBe("completed");
+			expect(result.summary.totalCases).toBe(1);
+			expect(result.results).toHaveLength(1);
+			expect(result.run.config.trials).toBe(1);
+			expect(result.summary.passAtK).toBeUndefined();
+			expect(spyFn).toHaveBeenCalledTimes(1);
+		}
+	});
+
+	it("should hit cache across consecutive SDK evaluate() runs using dbPath", async () => {
+		const tmpDir = mkdtempSync(join(tmpdir(), "llmbench-sdk-cache-"));
+		const dbPath = join(tmpDir, "bench.db");
+		try {
+			const spyFn = vi.fn<CustomGenerateFn>(async () => ({
+				output: "Paris",
+				latencyMs: 80,
+				tokenUsage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 },
+			}));
+
+			const run1 = await evaluate({
+				testCases: [{ input: "Capital of France?", expected: "Paris" }],
+				providers: [makeCustomConfig("CachedLLM")],
+				customProviders: new Map([["CachedLLM", spyFn]]),
+				dbPath,
+				cache: { ttlHours: 24 },
+			});
+
+			const run2 = await evaluate({
+				testCases: [{ input: "Capital of France?", expected: "Paris" }],
+				providers: [makeCustomConfig("CachedLLM")],
+				customProviders: new Map([["CachedLLM", spyFn]]),
+				dbPath,
+				cache: { ttlHours: 24 },
+			});
+
+			expect(run1.status).toBe("completed");
+			expect(run2.status).toBe("completed");
+			expect(spyFn).toHaveBeenCalledTimes(1);
+			expect(run2.results[0].result.output).toBe("Paris");
+			expect(run2.results[0].result.latencyMs).toBe(0);
+		} finally {
+			rmSync(tmpDir, { recursive: true, force: true });
+		}
 	});
 });
