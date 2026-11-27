@@ -13,19 +13,52 @@ export class EmbeddingSimilarityScorer implements IScorer {
 	}
 
 	async score(output: string, expected: string): Promise<ScoreResult> {
-		const [outputVec, expectedVec] = await Promise.all([
-			this.embedFn(output),
-			this.embedFn(expected),
-		]);
+		let outputVec: number[];
+		let expectedVec: number[];
+		try {
+			[outputVec, expectedVec] = await Promise.all([this.embedFn(output), this.embedFn(expected)]);
+		} catch (error) {
+			return {
+				scorerId: this.id,
+				scorerName: this.name,
+				scorerType: this.type,
+				value: 0,
+				reason: `Embedding generation failed: ${error instanceof Error ? error.message : String(error)}`,
+				metadata: { error: true },
+			};
+		}
+
+		if (
+			!Array.isArray(outputVec) ||
+			!Array.isArray(expectedVec) ||
+			outputVec.length === 0 ||
+			expectedVec.length === 0
+		) {
+			return this.result(0, 0, 0, "Empty embedding vector", { error: true });
+		}
 
 		if (outputVec.length !== expectedVec.length) {
-			return this.result(0, 0, `Dimension mismatch: ${outputVec.length} vs ${expectedVec.length}`);
+			return this.result(
+				0,
+				0,
+				0,
+				`Dimension mismatch: ${outputVec.length} vs ${expectedVec.length}`,
+				{
+					error: true,
+				},
+			);
 		}
 
 		const similarity = this.cosineSim(outputVec, expectedVec);
+		if (!Number.isFinite(similarity)) {
+			return this.result(0, 0, outputVec.length, "Non-finite embedding similarity", {
+				error: true,
+			});
+		}
 
 		return this.result(
 			Math.max(0, Math.min(1, similarity)),
+			similarity,
 			outputVec.length,
 			`Embedding similarity: ${similarity.toFixed(4)}`,
 		);
@@ -44,15 +77,21 @@ export class EmbeddingSimilarityScorer implements IScorer {
 		return denom === 0 ? 0 : dot / denom;
 	}
 
-	private result(value: number, dimensions: number, reason: string): ScoreResult {
+	private result(
+		value: number,
+		rawValue: number,
+		dimensions: number,
+		reason: string,
+		extraMetadata?: Record<string, unknown>,
+	): ScoreResult {
 		return {
 			scorerId: this.id,
 			scorerName: this.name,
 			scorerType: this.type,
 			value,
-			rawValue: value,
+			rawValue,
 			reason,
-			metadata: { dimensions },
+			metadata: { dimensions, ...extraMetadata },
 		};
 	}
 }
