@@ -56,16 +56,39 @@ export interface ProviderConfig {
 	extra?: Record<string, unknown>;
 }
 
-export type ProviderType =
-	| "openai"
-	| "azure-openai"
-	| "anthropic"
-	| "google"
-	| "mistral"
-	| "together"
-	| "bedrock"
-	| "ollama"
-	| "custom";
+export const PROVIDER_TYPES = [
+	"openai",
+	"azure-openai",
+	"anthropic",
+	"google",
+	"mistral",
+	"together",
+	"bedrock",
+	"ollama",
+	"custom",
+] as const;
+
+export type ProviderType = (typeof PROVIDER_TYPES)[number];
+
+export interface ProviderGenerateOptions extends Partial<ProviderConfig> {
+	signal?: AbortSignal;
+}
+
+export type ProviderGenerationConfig = Pick<
+	ProviderConfig,
+	| "temperature"
+	| "maxTokens"
+	| "topP"
+	| "frequencyPenalty"
+	| "presencePenalty"
+	| "stopSequences"
+	| "systemMessage"
+	| "responseFormat"
+	| "tools"
+	| "toolChoice"
+	| "stream"
+	| "timeoutMs"
+>;
 
 export interface ProviderResponse {
 	output: string;
@@ -91,9 +114,10 @@ export interface IProvider {
 	readonly responseFormat?: ResponseFormat;
 	readonly tools?: ToolDefinition[];
 	readonly toolChoice?: ToolChoice;
+	readonly generationConfig?: Readonly<ProviderGenerationConfig>;
 
 	generate(
 		input: string | ChatMessage[],
-		config?: Partial<ProviderConfig>,
+		config?: ProviderGenerateOptions,
 	): Promise<ProviderResponse>;
 }
