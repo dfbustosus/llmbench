@@ -8,31 +8,34 @@ export interface ScoreResult {
 	metadata?: Record<string, unknown>;
 }
 
-export type ScorerType =
-	| "exact-match"
-	| "contains"
-	| "regex"
-	| "json-match"
-	| "json-schema"
-	| "cosine-similarity"
-	| "levenshtein"
-	| "bleu"
-	| "rouge"
-	| "embedding-similarity"
-	| "llm-judge"
-	| "composite"
-	| "custom"
-	| "context-precision"
-	| "context-recall"
-	| "faithfulness"
-	| "answer-relevancy"
-	| "tool-call-accuracy"
-	| "trajectory-validation"
-	| "goal-completion"
-	| "is-json"
-	| "is-sql"
-	| "is-xml"
-	| "is-valid-function-call";
+export const SCORER_TYPES = [
+	"exact-match",
+	"contains",
+	"regex",
+	"json-match",
+	"json-schema",
+	"cosine-similarity",
+	"levenshtein",
+	"bleu",
+	"rouge",
+	"embedding-similarity",
+	"llm-judge",
+	"composite",
+	"custom",
+	"context-precision",
+	"context-recall",
+	"faithfulness",
+	"answer-relevancy",
+	"tool-call-accuracy",
+	"trajectory-validation",
+	"goal-completion",
+	"is-json",
+	"is-sql",
+	"is-xml",
+	"is-valid-function-call",
+] as const;
+
+export type ScorerType = (typeof SCORER_TYPES)[number];
 
 export interface ScorerConfig {
 	id: string;
@@ -46,6 +49,7 @@ export interface IScorer {
 	readonly id: string;
 	readonly name: string;
 	readonly type: ScorerType;
+	readonly outputIndependent?: boolean;
 
 	score(
 		output: string,
