@@ -1,9 +1,11 @@
 import {
+	CacheRepository,
 	CostRecordRepository,
 	createDB,
 	DatasetRepository,
 	EvalResultRepository,
 	EvalRunRepository,
+	EventRepository,
 	initializeDB,
 	type LLMBenchDB,
 	ProjectRepository,
@@ -11,11 +13,35 @@ import {
 	ScoreRepository,
 	TestCaseRepository,
 } from "@llmbench/db";
-import { initTRPC } from "@trpc/server";
+import { initTRPC, TRPCError } from "@trpc/server";
 import superjson from "superjson";
+
+const LOCAL_PATH_PATTERN = /(?:\/Users\/|\/home\/|\/var\/|\/tmp\/|[A-Za-z]:\\)/;
+
+function formatInternalErrorMessage(message: string): string {
+	if (process.env.NODE_ENV === "production") {
+		return "Internal server error";
+	}
+	const firstLine = message.split(/\r?\n/, 1)[0]?.trim() ?? "";
+	if (!firstLine || LOCAL_PATH_PATTERN.test(firstLine)) {
+		return "Internal server error";
+	}
+	return firstLine;
+}
 
 const t = initTRPC.context<{ db: LLMBenchDB }>().create({
 	transformer: superjson,
+	errorFormatter({ shape, error }) {
+		const { stack: _stack, ...safeData } = shape.data;
+		const isUnexpectedInternal =
+			error.code === "INTERNAL_SERVER_ERROR" && !(error.cause instanceof TRPCError);
+
+		return {
+			...shape,
+			message: isUnexpectedInternal ? formatInternalErrorMessage(shape.message) : shape.message,
+			data: safeData,
+		};
+	},
 });
 
 export const router = t.router;
@@ -46,6 +72,8 @@ function createRepositories(database: LLMBenchDB) {
 		score: new ScoreRepository(database),
 		costRecord: new CostRecordRepository(database),
 		provider: new ProviderRepository(database),
+		cache: new CacheRepository(database),
+		event: new EventRepository(database),
 	};
 }
 
