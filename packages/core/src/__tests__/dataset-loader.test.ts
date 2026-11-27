@@ -215,6 +215,48 @@ testCases:
 		expect(dataset.testCases[0].assert?.[0].weight).toBe(2.0);
 		expect(dataset.testCases[0].assert?.[0].options).toEqual({ caseSensitive: false });
 	});
+
+	it("should accept format and deterministic agent inline assertion types", () => {
+		const json = JSON.stringify({
+			testCases: [
+				{
+					input: "Q",
+					assert: [
+						{ type: "is-json", value: "" },
+						{ type: "is-sql", value: "" },
+						{ type: "is-xml", value: "" },
+						{ type: "is-valid-function-call", value: "" },
+						{ type: "tool-call-accuracy", value: "" },
+						{ type: "trajectory-validation", value: "" },
+					],
+				},
+			],
+		});
+		const filePath = writeTmpFile("new-inline-types.json", json);
+		const dataset = loadDataset(filePath);
+		expect(dataset.testCases[0].assert).toHaveLength(6);
+	});
+
+	it("should reject unsupported inline assertion types such as llm-judge and embedding-similarity", () => {
+		for (const unsupported of [
+			"llm-judge",
+			"embedding-similarity",
+			"faithfulness",
+			"goal-completion",
+		]) {
+			const json = JSON.stringify({
+				testCases: [
+					{
+						input: "Q",
+						expected: "A",
+						assert: [{ type: unsupported, value: "A" }],
+					},
+				],
+			});
+			const filePath = writeTmpFile(`unsupported-${unsupported}.json`, json);
+			expect(() => loadDataset(filePath)).toThrow("is not valid");
+		}
+	});
 });
 
 describe("validateDataset", () => {
