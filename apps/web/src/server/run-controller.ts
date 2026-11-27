@@ -2,19 +2,18 @@ import { CostCalculator } from "@llmbench/core/cost";
 import { CacheManager, EvaluationEngine, EventPersister } from "@llmbench/core/engine";
 import { createProvider } from "@llmbench/core/providers";
 import { type CreateScorerOptions, createScorer } from "@llmbench/core/scorers";
+import type { EventRepository } from "@llmbench/db";
+import type { EvalEvent, EvalRun, IProvider, IScorer, ScorerConfig } from "@llmbench/types";
+import { TRPCError } from "@trpc/server";
 import {
-	CacheRepository,
-	CostRecordRepository,
-	EvalResultRepository,
-	EvalRunRepository,
-	EventRepository,
-	ScoreRepository,
-} from "@llmbench/db";
-import type { EvalEvent, EvalRun, IProvider, ScorerConfig } from "@llmbench/types";
-import { providerConfigFromRecord } from "@/server/provider-config";
-import { getDB, getRepos } from "@/trpc/server";
+	assertSafeOutboundProvider,
+	providerConfigFromRecord,
+	toTRPCError,
+} from "@/server/provider-config";
+import { getRepos } from "@/trpc/server";
 
 const WEB_RUN_TAG = "source:web";
+export const MAX_ACTIVE_RUNS = 5;
 
 const globalForRuns = globalThis as unknown as {
 	__llmbenchWebRunControllers?: Map<string, AbortController>;
@@ -38,6 +37,8 @@ export interface StartEvaluationRunInput {
 	cacheEnabled: boolean;
 	ttlHours?: number;
 	tags?: string[];
+	trials?: number;
+	passThreshold?: number;
 }
 
 export interface CancelEvaluationRunResult {
@@ -75,25 +76,35 @@ function persistEvent(eventRepo: EventRepository, event: EvalEvent): void {
 }
 
 export async function startEvaluationRun(input: StartEvaluationRunInput): Promise<EvalRun> {
-	const db = getDB();
+	const controllers = getRunControllers();
+	if (controllers.size >= MAX_ACTIVE_RUNS) {
+		throw new TRPCError({
+			code: "TOO_MANY_REQUESTS",
+			message: `Maximum concurrent evaluation runs (${MAX_ACTIVE_RUNS}) reached. Wait for an active run to finish or cancel one before starting another.`,
+		});
+	}
+
 	const repos = getRepos();
 
 	const project = await repos.project.findById(input.projectId);
 	if (!project) {
-		throw new Error("Project not found");
+		throw new TRPCError({ code: "NOT_FOUND", message: "Project not found" });
 	}
 
 	const dataset = await repos.dataset.findById(input.datasetId);
 	if (!dataset) {
-		throw new Error("Dataset not found");
+		throw new TRPCError({ code: "NOT_FOUND", message: "Dataset not found" });
 	}
 	if (dataset.projectId !== input.projectId) {
-		throw new Error("Dataset does not belong to this project");
+		throw new TRPCError({
+			code: "BAD_REQUEST",
+			message: "Dataset does not belong to this project",
+		});
 	}
 
 	const testCases = await repos.testCase.findByDatasetId(input.datasetId);
 	if (testCases.length === 0) {
-		throw new Error("Dataset has no test cases");
+		throw new TRPCError({ code: "BAD_REQUEST", message: "Dataset has no test cases" });
 	}
 
 	const projectProviders = await repos.provider.findByProjectId(input.projectId);
@@ -105,13 +116,22 @@ export async function startEvaluationRun(input: StartEvaluationRunInput): Promis
 	);
 
 	if (selectedProviders.length === 0) {
-		throw new Error("No providers selected. Add a provider from the dashboard Providers page.");
+		throw new TRPCError({
+			code: "BAD_REQUEST",
+			message: "No providers selected. Add a provider from the dashboard Providers page.",
+		});
 	}
 	if (selectedProviders.length !== selectedProviderIds.size) {
-		throw new Error("One or more selected providers were not found in this project");
+		throw new TRPCError({
+			code: "BAD_REQUEST",
+			message: "One or more selected providers were not found in this project",
+		});
 	}
 	if (selectedProviders.some((provider) => provider.type === "custom")) {
-		throw new Error("Custom providers require SDK/CLI code and cannot run from the dashboard.");
+		throw new TRPCError({
+			code: "BAD_REQUEST",
+			message: "Custom providers require SDK/CLI code and cannot run from the dashboard.",
+		});
 	}
 
 	const providerMap = new Map<string, IProvider>();
@@ -120,39 +140,52 @@ export async function startEvaluationRun(input: StartEvaluationRunInput): Promis
 
 	for (const record of selectedProviders) {
 		const providerConfig = providerConfigFromRecord(record);
-		const provider = createProvider(providerConfig);
+		try {
+			assertSafeOutboundProvider(providerConfig);
+		} catch (error) {
+			throw new TRPCError({
+				code: "BAD_REQUEST",
+				message: error instanceof Error ? error.message : "Unsafe provider outbound endpoint",
+			});
+		}
+
+		let provider: IProvider;
+		try {
+			provider = createProvider(providerConfig);
+		} catch (error) {
+			throw toTRPCError(error);
+		}
 		providerIds.push(record.id);
 		providerMap.set(record.id, provider);
 		providersByName.set(record.name, provider);
 	}
 
 	const fallbackProvider = providersByName.values().next().value;
-	const scorers = input.scorerConfigs.map((scorerConfig) => {
-		const scorerOptions: CreateScorerOptions = {};
-		const providerName = scorerConfig.options?.provider as string | undefined;
-		if (providerName && providersByName.has(providerName)) {
-			scorerOptions.provider = providersByName.get(providerName);
-		} else if (fallbackProvider) {
-			scorerOptions.provider = fallbackProvider;
-		}
-		return createScorer(scorerConfig, scorerOptions);
-	});
-
-	const evalRunRepo = new EvalRunRepository(db);
-	const evalResultRepo = new EvalResultRepository(db);
-	const scoreRepo = new ScoreRepository(db);
-	const costRecordRepo = new CostRecordRepository(db);
-	const eventRepo = new EventRepository(db);
-	const cacheRepo = new CacheRepository(db);
+	let scorers: IScorer[];
+	try {
+		scorers = input.scorerConfigs.map((scorerConfig) => {
+			const scorerOptions: CreateScorerOptions = {};
+			const providerName = scorerConfig.options?.provider as string | undefined;
+			if (providerName && providersByName.has(providerName)) {
+				scorerOptions.provider = providersByName.get(providerName);
+			} else if (fallbackProvider) {
+				scorerOptions.provider = fallbackProvider;
+			}
+			return createScorer(scorerConfig, scorerOptions);
+		});
+	} catch (error) {
+		throw toTRPCError(error);
+	}
 
 	let cacheManager: CacheManager | undefined;
 	if (input.cacheEnabled) {
-		await cacheRepo.deleteExpired();
-		cacheManager = new CacheManager(cacheRepo, { enabled: true, ttlHours: input.ttlHours });
+		await repos.cache.deleteExpired();
+		cacheManager = new CacheManager(repos.cache, { enabled: true, ttlHours: input.ttlHours });
 	}
 
+	const trials = input.trials ?? 1;
 	const tags = [...new Set([WEB_RUN_TAG, ...(input.tags ?? [])])];
-	const run = await evalRunRepo.create({
+	const run = await repos.evalRun.create({
 		projectId: input.projectId,
 		datasetId: input.datasetId,
 		config: {
@@ -161,36 +194,38 @@ export async function startEvaluationRun(input: StartEvaluationRunInput): Promis
 			concurrency: input.concurrency,
 			maxRetries: input.maxRetries,
 			timeoutMs: input.timeoutMs,
+			...(input.trials !== undefined ? { trials: input.trials } : {}),
+			...(input.passThreshold !== undefined ? { passThreshold: input.passThreshold } : {}),
 		},
-		totalCases: testCases.length * providerIds.length,
+		totalCases: testCases.length * providerIds.length * trials,
 		datasetVersion: dataset.version,
 		tags,
 	});
 
 	const controller = new AbortController();
-	getRunControllers().set(run.id, controller);
+	controllers.set(run.id, controller);
 
 	const engine = new EvaluationEngine({
 		providers: providerMap,
 		scorers,
-		evalRunRepo,
-		evalResultRepo,
-		scoreRepo,
-		costRecordRepo,
+		evalRunRepo: repos.evalRun,
+		evalResultRepo: repos.evalResult,
+		scoreRepo: repos.score,
+		costRecordRepo: repos.costRecord,
 		costCalculator: new CostCalculator(),
 		cacheManager,
 	});
 
-	engine.onEvent(new EventPersister(eventRepo).handler());
-	eventRepo.deleteStale();
+	engine.onEvent(new EventPersister(repos.event).handler());
+	repos.event.deleteStale();
 
 	void engine
 		.execute(run, testCases, controller.signal)
 		.catch(async (error) => {
 			const failedEvent = createRunFailedEvent(run.id, error);
 			try {
-				await evalRunRepo.updateStatus(run.id, "failed");
-				persistEvent(eventRepo, failedEvent);
+				await repos.evalRun.updateStatus(run.id, "failed");
+				persistEvent(repos.event, failedEvent);
 			} catch (persistError) {
 				console.error(
 					"[llmbench-web] Failed to mark run as failed:",
@@ -221,19 +256,24 @@ export async function cancelEvaluationRun(runId: string): Promise<CancelEvaluati
 	const repos = getRepos();
 	const run = await repos.evalRun.findById(runId);
 	if (!run) {
-		throw new Error("Run not found");
+		throw new TRPCError({ code: "NOT_FOUND", message: "Run not found" });
 	}
 	if (run.status !== "running" && run.status !== "pending") {
-		throw new Error(`Cannot cancel run with status "${run.status}"`);
+		throw new TRPCError({
+			code: "BAD_REQUEST",
+			message: `Cannot cancel run with status "${run.status}"`,
+		});
 	}
 
 	if (run.tags?.includes(WEB_RUN_TAG)) {
 		await repos.evalRun.updateStatus(runId, "cancelled");
-		persistEvent(new EventRepository(getDB()), createRunCancelledEvent(run));
+		persistEvent(repos.event, createRunCancelledEvent(run));
 		return { cancelled: true, managed: false };
 	}
 
-	throw new Error(
-		"This run is not managed by the dashboard process. Stop the CLI process that started it to cancel execution.",
-	);
+	throw new TRPCError({
+		code: "BAD_REQUEST",
+		message:
+			"This run is not managed by the dashboard process. Stop the CLI process that started it to cancel execution.",
+	});
 }
