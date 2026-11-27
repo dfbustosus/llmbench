@@ -1,6 +1,7 @@
 import type {
 	ChatMessage,
 	ProviderConfig,
+	ProviderGenerateOptions,
 	ProviderResponse,
 	ProviderType,
 	TokenUsage,
@@ -30,11 +31,6 @@ export abstract class OpenAICompatibleProvider extends BaseProvider {
 		this.baseUrl = config.baseUrl || defaultBaseUrl;
 	}
 
-	/** Provider name used in error messages (e.g. "OpenAI", "Mistral"). */
-	protected get providerLabel(): string {
-		return this.type.charAt(0).toUpperCase() + this.type.slice(1);
-	}
-
 	/** Build request headers. Override for providers with non-Bearer auth. */
 	protected buildHeaders(): Record<string, string> {
 		return {
@@ -53,9 +49,24 @@ export abstract class OpenAICompatibleProvider extends BaseProvider {
 		body.max_completion_tokens = maxTokens;
 	}
 
+	private prepareMessages(
+		input: string | ChatMessage[],
+		cfg: ProviderConfig,
+		overrides?: ProviderGenerateOptions,
+	): ChatMessage[] {
+		const messages = this.buildMessages(input, overrides);
+		if (
+			cfg.responseFormat?.type === "json_object" &&
+			!messages.some((m) => /json/i.test(m.content))
+		) {
+			return [{ role: "system", content: "Respond with a valid JSON object." }, ...messages];
+		}
+		return messages;
+	}
+
 	async generate(
 		input: string | ChatMessage[],
-		overrides?: Partial<ProviderConfig>,
+		overrides?: ProviderGenerateOptions,
 	): Promise<ProviderResponse> {
 		const cfg = this.mergeConfig(overrides);
 
@@ -67,7 +78,7 @@ export abstract class OpenAICompatibleProvider extends BaseProvider {
 		const startTime = Date.now();
 
 		try {
-			const messages = this.buildMessages(input, overrides);
+			const messages = this.prepareMessages(input, cfg, overrides);
 
 			const body: Record<string, unknown> = {
 				model: cfg.model,
@@ -88,31 +99,17 @@ export abstract class OpenAICompatibleProvider extends BaseProvider {
 				method: "POST",
 				headers: this.buildHeaders(),
 				body: JSON.stringify(body),
-				signal: this.createTimeoutSignal(cfg.timeoutMs),
+				signal: this.buildRequestSignal(cfg.timeoutMs, overrides?.signal),
+				redirect: "error",
 			});
+
+			if (!response.ok) {
+				const errorMsg = await this.parseErrorBody(response);
+				throw this.createHttpProviderError(response, errorMsg);
+			}
 
 			const data = (await response.json()) as Record<string, unknown>;
 			const latencyMs = Date.now() - startTime;
-
-			if (!response.ok) {
-				const err = data.error as Record<string, unknown> | undefined;
-				const errorMsg =
-					(err?.message as string) || JSON.stringify(data) || `HTTP ${response.status}`;
-
-				{
-					const code =
-						response.status === 429 ? ErrorCode.PROVIDER_RATE_LIMIT : ErrorCode.PROVIDER_API_ERROR;
-					throw new ProviderError(
-						code,
-						`${this.providerLabel} API error (${response.status}): ${errorMsg}`,
-						{
-							providerName: this.name,
-							providerType: this.type,
-							statusCode: response.status,
-						},
-					);
-				}
-			}
 
 			const choices = data.choices as Array<Record<string, unknown>> | undefined;
 			const message = choices?.[0]?.message as Record<string, unknown> | undefined;
@@ -145,10 +142,8 @@ export abstract class OpenAICompatibleProvider extends BaseProvider {
 				toolCalls,
 			};
 		} catch (error) {
+			this.rethrowOperationalError(error, cfg.timeoutMs, overrides?.signal);
 			const latencyMs = Date.now() - startTime;
-			if (error instanceof ProviderError) {
-				throw error;
-			}
 			return {
 				output: "",
 				latencyMs,
@@ -161,7 +156,7 @@ export abstract class OpenAICompatibleProvider extends BaseProvider {
 	private async generateStreaming(
 		input: string | ChatMessage[],
 		cfg: ProviderConfig,
-		overrides?: Partial<ProviderConfig>,
+		overrides?: ProviderGenerateOptions,
 	): Promise<ProviderResponse> {
 		const startTime = Date.now();
 		let timeToFirstTokenMs: number | undefined;
@@ -169,7 +164,7 @@ export abstract class OpenAICompatibleProvider extends BaseProvider {
 		let tokenUsage: TokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
 
 		try {
-			const messages = this.buildMessages(input, overrides);
+			const messages = this.prepareMessages(input, cfg, overrides);
 
 			const body: Record<string, unknown> = {
 				model: cfg.model,
@@ -190,28 +185,13 @@ export abstract class OpenAICompatibleProvider extends BaseProvider {
 				method: "POST",
 				headers: this.buildHeaders(),
 				body: JSON.stringify(body),
-				signal: this.createTimeoutSignal(cfg.timeoutMs),
+				signal: this.buildRequestSignal(cfg.timeoutMs, overrides?.signal),
+				redirect: "error",
 			});
 
 			if (!response.ok) {
-				const data = (await response.json()) as Record<string, unknown>;
-				const err = data.error as Record<string, unknown> | undefined;
-				const errorMsg =
-					(err?.message as string) || JSON.stringify(data) || `HTTP ${response.status}`;
-
-				{
-					const code =
-						response.status === 429 ? ErrorCode.PROVIDER_RATE_LIMIT : ErrorCode.PROVIDER_API_ERROR;
-					throw new ProviderError(
-						code,
-						`${this.providerLabel} API error (${response.status}): ${errorMsg}`,
-						{
-							providerName: this.name,
-							providerType: this.type,
-							statusCode: response.status,
-						},
-					);
-				}
+				const errorMsg = await this.parseErrorBody(response);
+				throw this.createHttpProviderError(response, errorMsg);
 			}
 
 			if (!response.body) {
@@ -255,10 +235,8 @@ export abstract class OpenAICompatibleProvider extends BaseProvider {
 				tokenUsage,
 			};
 		} catch (error) {
+			this.rethrowOperationalError(error, cfg.timeoutMs, overrides?.signal);
 			const latencyMs = Date.now() - startTime;
-			if (error instanceof ProviderError) {
-				throw error;
-			}
 			return {
 				output: chunks.join(""),
 				latencyMs,
