@@ -1,6 +1,6 @@
 {
 	"name": "@llmbench/db",
-	"version": "1.0.4",
+	"version": "1.1.0",
 	"description": "SQLite database layer for LLMBench",
 	"type": "module",
 	"license": "Apache-2.0",
@@ -17,13 +17,16 @@
 	"types": "./dist/index.d.ts",
 	"sideEffects": false,
 	"files": [
-		"dist/migrations",
 		"dist/repositories",
 		"dist/schema",
 		"dist/client.*",
 		"dist/constants.*",
-		"dist/index.*"
+		"dist/index.*",
+		"dist/sanitize.*"
 	],
+	"engines": {
+		"node": ">=20"
+	},
 	"exports": {
 		".": {
 			"types": "./dist/index.d.ts",
