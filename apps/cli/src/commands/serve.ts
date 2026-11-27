@@ -20,10 +20,6 @@ export interface ServePlan {
 	url: string;
 }
 
-function isDirectory(path: string): boolean {
-	return existsSync(path);
-}
-
 function hasWebPackage(path: string): boolean {
 	return existsSync(resolve(path, "package.json"));
 }
@@ -81,7 +77,7 @@ export function findWebAppDirectory(
 }
 
 export function chooseServeScript(webDir: string): "dev" | "start" {
-	return isDirectory(resolve(webDir, ".next")) ? "start" : "dev";
+	return existsSync(resolve(webDir, ".next", "BUILD_ID")) ? "start" : "dev";
 }
 
 export async function assertPortAvailable(port: number): Promise<void> {
