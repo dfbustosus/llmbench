@@ -1,11 +1,20 @@
 import type { ComparisonResult } from "@llmbench/types";
 import type { EvalExportData, RunExportData } from "./index.js";
 
+const FORMULA_INJECTION_RE = /^[\s\t\r]*[=+\-@]|^[\t\r]/;
+const PLAIN_NUMERIC_RE = /^[+-]?\d+(?:\.\d+)?%?$/;
+
 export function escapeCsvField(value: unknown): string {
 	if (value === null || value === undefined) {
 		return "";
 	}
+	if (typeof value === "number") {
+		return String(value);
+	}
 	const str = String(value);
+	if (FORMULA_INJECTION_RE.test(str) && !PLAIN_NUMERIC_RE.test(str)) {
+		return `"'${str.replace(/"/g, '""')}"`;
+	}
 	if (str.includes(",") || str.includes('"') || str.includes("\n") || str.includes("\r")) {
 		return `"${str.replace(/"/g, '""')}"`;
 	}
@@ -48,8 +57,9 @@ export function exportRunToCsv(data: RunExportData): string {
 	// Data rows
 	data.results.forEach((result, i) => {
 		const resultScores = data.scores.get(result.id) ?? [];
+		const scoreMap = new Map(resultScores.map((sc) => [sc.scorerName, sc]));
 		const scoreValues = scorerCols.map((name) => {
-			const s = resultScores.find((sc) => sc.scorerName === name);
+			const s = scoreMap.get(name);
 			return s ? s.value.toFixed(4) : "";
 		});
 
@@ -200,8 +210,9 @@ export function exportEvalToCsv(data: EvalExportData): string {
 
 	// Data rows
 	for (const r of data.results) {
+		const scoreMap = new Map(r.scores.map((sc) => [sc.scorer, sc]));
 		const scoreValues = scorerCols.map((name) => {
-			const s = r.scores.find((sc) => sc.scorer === name);
+			const s = scoreMap.get(name);
 			return s ? s.value.toFixed(4) : "";
 		});
 
