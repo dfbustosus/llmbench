@@ -1,6 +1,7 @@
 import type {
 	ChatMessage,
 	ProviderConfig,
+	ProviderGenerateOptions,
 	ProviderResponse,
 	TokenUsage,
 	ToolCall,
@@ -21,7 +22,7 @@ export class GoogleProvider extends BaseProvider {
 
 	async generate(
 		input: string | ChatMessage[],
-		overrides?: Partial<ProviderConfig>,
+		overrides?: ProviderGenerateOptions,
 	): Promise<ProviderResponse> {
 		const cfg = this.mergeConfig(overrides);
 
@@ -94,29 +95,25 @@ export class GoogleProvider extends BaseProvider {
 				body.tool_config = toolConfig;
 			}
 
-			const url = `${this.baseUrl}/models/${cfg.model}:generateContent`;
+			const url = `${this.baseUrl}/models/${encodeURIComponent(cfg.model)}:generateContent`;
 			const response = await fetch(url, {
 				method: "POST",
 				headers: {
 					"Content-Type": "application/json",
 					"x-goog-api-key": this.apiKey,
 				},
-				signal: this.createTimeoutSignal(cfg.timeoutMs),
+				signal: this.buildRequestSignal(cfg.timeoutMs, overrides?.signal),
 				body: JSON.stringify(body),
+				redirect: "error",
 			});
+
+			if (!response.ok) {
+				const errorMsg = await this.parseErrorBody(response);
+				throw this.createHttpProviderError(response, errorMsg);
+			}
 
 			const data = (await response.json()) as Record<string, unknown>;
 			const latencyMs = Date.now() - startTime;
-
-			if (!response.ok) {
-				const err = data.error as Record<string, unknown> | undefined;
-				return {
-					output: "",
-					latencyMs,
-					tokenUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
-					error: (err?.message as string) || `HTTP ${response.status}`,
-				};
-			}
 
 			const candidates = data.candidates as Array<Record<string, unknown>> | undefined;
 			const parts = (candidates?.[0]?.content as Record<string, unknown>)?.parts as
@@ -160,6 +157,7 @@ export class GoogleProvider extends BaseProvider {
 				toolCalls,
 			};
 		} catch (error) {
+			this.rethrowOperationalError(error, cfg.timeoutMs, overrides?.signal);
 			const latencyMs = Date.now() - startTime;
 			return {
 				output: "",
@@ -173,7 +171,7 @@ export class GoogleProvider extends BaseProvider {
 	private async generateStreaming(
 		input: string | ChatMessage[],
 		cfg: ProviderConfig,
-		overrides?: Partial<ProviderConfig>,
+		overrides?: ProviderGenerateOptions,
 	): Promise<ProviderResponse> {
 		const startTime = Date.now();
 		let timeToFirstTokenMs: number | undefined;
@@ -206,26 +204,21 @@ export class GoogleProvider extends BaseProvider {
 				body.systemInstruction = { parts: [{ text: systemText }] };
 			}
 
-			const url = `${this.baseUrl}/models/${cfg.model}:streamGenerateContent?alt=sse`;
+			const url = `${this.baseUrl}/models/${encodeURIComponent(cfg.model)}:streamGenerateContent?alt=sse`;
 			const response = await fetch(url, {
 				method: "POST",
 				headers: {
 					"Content-Type": "application/json",
 					"x-goog-api-key": this.apiKey,
 				},
-				signal: this.createTimeoutSignal(cfg.timeoutMs),
+				signal: this.buildRequestSignal(cfg.timeoutMs, overrides?.signal),
 				body: JSON.stringify(body),
+				redirect: "error",
 			});
 
 			if (!response.ok) {
-				const data = (await response.json()) as Record<string, unknown>;
-				const err = data.error as Record<string, unknown> | undefined;
-				return {
-					output: "",
-					latencyMs: Date.now() - startTime,
-					tokenUsage,
-					error: (err?.message as string) || `HTTP ${response.status}`,
-				};
+				const errorMsg = await this.parseErrorBody(response);
+				throw this.createHttpProviderError(response, errorMsg);
 			}
 
 			if (!response.body) {
@@ -242,7 +235,11 @@ export class GoogleProvider extends BaseProvider {
 				const parts = (candidates?.[0]?.content as Record<string, unknown>)?.parts as
 					| Array<{ text?: string }>
 					| undefined;
-				const text = parts?.[0]?.text;
+				const text =
+					parts
+						?.filter((p) => p.text != null)
+						.map((p) => p.text ?? "")
+						.join("") ?? "";
 
 				if (text) {
 					if (timeToFirstTokenMs === undefined) {
@@ -268,6 +265,7 @@ export class GoogleProvider extends BaseProvider {
 				tokenUsage,
 			};
 		} catch (error) {
+			this.rethrowOperationalError(error, cfg.timeoutMs, overrides?.signal);
 			return {
 				output: chunks.join(""),
 				latencyMs: Date.now() - startTime,
