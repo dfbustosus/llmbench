@@ -1,6 +1,7 @@
+import type { ProviderConfig } from "@llmbench/types";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { LLMBenchDB } from "../client.js";
-import { createInMemoryDB, initializeDB } from "../client.js";
+import { closeDB, createInMemoryDB, initializeDB } from "../client.js";
 import { CacheRepository } from "../repositories/cache-repository.js";
 import { CostRecordRepository } from "../repositories/cost-record-repository.js";
 import { DatasetRepository } from "../repositories/dataset-repository.js";
@@ -11,6 +12,7 @@ import { ProjectRepository } from "../repositories/project-repository.js";
 import { ProviderRepository } from "../repositories/provider-repository.js";
 import { ScoreRepository } from "../repositories/score-repository.js";
 import { TestCaseRepository } from "../repositories/test-case-repository.js";
+import { sanitizeProviderConfig } from "../sanitize.js";
 
 let db: LLMBenchDB;
 
@@ -761,13 +763,45 @@ describe("CacheRepository", () => {
 		expect(permanent).not.toBeNull();
 	});
 
-	it("should reject duplicate cache keys", async () => {
+	it("should upsert duplicate cache keys and refresh expired entries", async () => {
 		const repo = new CacheRepository(db);
-		await repo.create({ cacheKey: "dup", model: "gpt-4", input: "Q", output: "A" });
+		const expiredAt = new Date(Date.now() - 60_000).toISOString();
+		const first = await repo.create({
+			cacheKey: "dup",
+			model: "gpt-4",
+			input: "Q",
+			output: "Stale A",
+			expiresAt: expiredAt,
+		});
+		await repo.incrementHits(first.id);
+		await repo.incrementHits(first.id);
 
-		await expect(
-			repo.create({ cacheKey: "dup", model: "gpt-4", input: "Q2", output: "A2" }),
-		).rejects.toThrow();
+		const freshExpiresAt = new Date(Date.now() + 60_000).toISOString();
+		const refreshed = await repo.create({
+			cacheKey: "dup",
+			model: "gpt-4o",
+			input: "Q2",
+			output: "Fresh A2",
+			tokenUsage: { inputTokens: 10, outputTokens: 20, totalTokens: 30 },
+			latencyMs: 95,
+			expiresAt: freshExpiresAt,
+			toolCalls: JSON.stringify([
+				{ id: "tc1", type: "function", function: { name: "fn", arguments: "{}" } },
+			]),
+		});
+
+		expect(refreshed.id).toBe(first.id);
+		expect(refreshed.output).toBe("Fresh A2");
+		expect(refreshed.model).toBe("gpt-4o");
+		expect(refreshed.hits).toBe(0);
+		expect(refreshed.expiresAt).toBe(freshExpiresAt);
+		expect(await repo.count()).toBe(1);
+
+		const found = await repo.findByKey("dup");
+		expect(found?.output).toBe("Fresh A2");
+		expect(found?.hits).toBe(0);
+		expect(found?.tokenUsage).toEqual({ inputTokens: 10, outputTokens: 20, totalTokens: 30 });
+		expect(found?.toolCalls).toBeDefined();
 	});
 
 	it("should handle entry without tokenUsage", async () => {
@@ -1020,7 +1054,7 @@ describe("Schema Migration", () => {
 		const version = rawDb.get(`SELECT version FROM schema_migrations LIMIT 1`) as {
 			version: number;
 		};
-		expect(version.version).toBe(4);
+		expect(version.version).toBe(5);
 
 		// Verify data survived migration
 		const projects = rawDb.all(`SELECT * FROM projects`);
@@ -1063,7 +1097,7 @@ describe("Schema Migration", () => {
 		const version = rawDb.get(`SELECT version FROM schema_migrations LIMIT 1`) as {
 			version: number;
 		};
-		expect(version.version).toBe(4);
+		expect(version.version).toBe(5);
 	});
 });
 
@@ -1457,5 +1491,633 @@ describe("EvalRunRepository - countAll and findRecent", () => {
 		expect(recent).toHaveLength(2);
 		// Most recent first
 		expect(recent[0].createdAt >= recent[1].createdAt).toBe(true);
+	});
+});
+
+describe("sanitizeProviderConfig and ProviderRepository secret stripping", () => {
+	it("should return undefined when config is undefined or non-plain-object", () => {
+		expect(sanitizeProviderConfig(undefined)).toBeUndefined();
+		expect(sanitizeProviderConfig(null as unknown as Partial<ProviderConfig>)).toBeUndefined();
+		expect(
+			sanitizeProviderConfig("not-an-object" as unknown as Partial<ProviderConfig>),
+		).toBeUndefined();
+		expect(sanitizeProviderConfig([] as unknown as Partial<ProviderConfig>)).toBeUndefined();
+	});
+
+	it("should strip apiKey and secret extra fields without mutating input or stripping maxTokens", () => {
+		const input = {
+			apiKey: "sk-top-secret",
+			temperature: 0.2,
+			maxTokens: 2048,
+			extra: {
+				region: "us-east-1",
+				maxTokens: 1024,
+				max_output_tokens: 512,
+				apiVersion: "2024-06-01",
+				accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+				secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+				sessionToken: "FwoGZXIvYXdz",
+				api_key: "nested-secret",
+				password: "db-password",
+				authorization: "Bearer xyz",
+				headers: { "x-api-key": "header-secret" },
+				privateKey: "-----BEGIN PRIVATE KEY-----",
+				credentials: { user: "u", pass: "p" },
+				nested: {
+					safeFlag: true,
+					authToken: "secret-token",
+					clientSecret: "super-secret",
+				},
+				onlySecrets: {
+					secret_access_key: "gone",
+				},
+			},
+		};
+
+		const sanitized = sanitizeProviderConfig(input);
+
+		// Input must not be mutated
+		expect(input.apiKey).toBe("sk-top-secret");
+		expect(input.extra.accessKeyId).toBe("AKIAIOSFODNN7EXAMPLE");
+
+		expect(sanitized).toEqual({
+			temperature: 0.2,
+			maxTokens: 2048,
+			extra: {
+				region: "us-east-1",
+				maxTokens: 1024,
+				max_output_tokens: 512,
+				apiVersion: "2024-06-01",
+				nested: {
+					safeFlag: true,
+				},
+			},
+		});
+	});
+
+	it("should omit extra when all extra keys are stripped", () => {
+		const sanitized = sanitizeProviderConfig({
+			temperature: 0.5,
+			extra: {
+				accessKeyId: "AKIA123",
+				secretAccessKey: "SECRET123",
+				sessionToken: "TOKEN123",
+			},
+		});
+
+		expect(sanitized).toEqual({ temperature: 0.5 });
+		expect("extra" in (sanitized ?? {})).toBe(false);
+	});
+
+	it("should strip secrets in ProviderRepository on create, update, and legacy DB read", async () => {
+		const projectRepo = new ProjectRepository(db);
+		const project = await projectRepo.create({ name: "SecretTest" });
+		const providerRepo = new ProviderRepository(db);
+
+		const created = await providerRepo.create({
+			projectId: project.id,
+			type: "bedrock",
+			name: "Bedrock Claude",
+			model: "anthropic.claude-3-sonnet",
+			config: {
+				apiKey: "sk-should-not-persist",
+				maxTokens: 4096,
+				extra: {
+					region: "us-west-2",
+					accessKeyId: "AKIA-TEST",
+					secretAccessKey: "SECRET-TEST",
+					sessionToken: "SESSION-TEST",
+				},
+			},
+		});
+
+		expect(created.config).toEqual({
+			maxTokens: 4096,
+			extra: { region: "us-west-2" },
+		});
+
+		// Verify raw SQLite row does not contain secrets
+		const rawCreated = db.get(`SELECT config FROM providers WHERE id = '${created.id}'`) as {
+			config: string;
+		};
+		expect(rawCreated.config).not.toContain("sk-should-not-persist");
+		expect(rawCreated.config).not.toContain("AKIA-TEST");
+		expect(rawCreated.config).not.toContain("SECRET-TEST");
+		expect(rawCreated.config).not.toContain("SESSION-TEST");
+
+		// Verify update also strips secrets
+		const updated = await providerRepo.update(created.id, {
+			config: {
+				apiKey: "sk-updated-secret",
+				temperature: 0.3,
+				extra: {
+					region: "eu-west-1",
+					awsSecretAccessKey: "UPDATED-SECRET",
+				},
+			},
+		});
+		expect(updated?.config).toEqual({
+			temperature: 0.3,
+			extra: { region: "eu-west-1" },
+		});
+
+		const rawUpdated = db.get(`SELECT config FROM providers WHERE id = '${created.id}'`) as {
+			config: string;
+		};
+		expect(rawUpdated.config).not.toContain("sk-updated-secret");
+		expect(rawUpdated.config).not.toContain("UPDATED-SECRET");
+
+		// Simulate legacy row written directly to SQLite with secrets intact
+		const legacyConfig = JSON.stringify({
+			apiKey: "sk-legacy-leak",
+			temperature: 0.1,
+			extra: {
+				region: "ap-northeast-1",
+				accessKeyId: "LEGACY-AKIA",
+				secretAccessKey: "LEGACY-SECRET",
+			},
+		});
+		db.run(`UPDATE providers SET config = '${legacyConfig}' WHERE id = '${created.id}'`);
+
+		const readBack = await providerRepo.findById(created.id);
+		expect(readBack?.config).toEqual({
+			temperature: 0.1,
+			extra: { region: "ap-northeast-1" },
+		});
+	});
+
+	it("should strip top-level secret keys on both create() and legacy DB read (toRecord())", async () => {
+		const projectRepo = new ProjectRepository(db);
+		const project = await projectRepo.create({ name: "TopLevelSecretTest" });
+		const providerRepo = new ProviderRepository(db);
+
+		const created = await providerRepo.create({
+			projectId: project.id,
+			type: "custom",
+			name: "Custom Provider",
+			model: "custom-v1",
+			config: {
+				temperature: 0.4,
+				maxTokens: 1024,
+				api_key: "sk-snake-secret",
+				accessKeyId: "AKIA-TOP-LEVEL",
+				secretAccessKey: "SECRET-TOP-LEVEL",
+				headers: { Authorization: "Bearer top-secret" },
+				password: "top-level-password",
+			} as unknown as Partial<ProviderConfig>,
+		});
+
+		expect(created.config).toEqual({
+			temperature: 0.4,
+			maxTokens: 1024,
+		});
+
+		const rawCreated = db.get(`SELECT config FROM providers WHERE id = '${created.id}'`) as {
+			config: string;
+		};
+		expect(rawCreated.config).not.toContain("sk-snake-secret");
+		expect(rawCreated.config).not.toContain("AKIA-TOP-LEVEL");
+		expect(rawCreated.config).not.toContain("SECRET-TOP-LEVEL");
+		expect(rawCreated.config).not.toContain("Bearer top-secret");
+		expect(rawCreated.config).not.toContain("top-level-password");
+
+		// Simulate legacy DB row with top-level secret keys intact
+		const legacyConfig = JSON.stringify({
+			temperature: 0.6,
+			api_key: "sk-legacy-snake",
+			accessKeyId: "AKIA-LEGACY-TOP",
+			secretAccessKey: "SECRET-LEGACY-TOP",
+			headers: { "x-api-key": "legacy-header-secret" },
+			password: "legacy-top-password",
+		});
+		db.run(`UPDATE providers SET config = '${legacyConfig}' WHERE id = '${created.id}'`);
+
+		const readBack = await providerRepo.findById(created.id);
+		expect(readBack?.config).toEqual({
+			temperature: 0.6,
+		});
+	});
+
+	it("should recursively strip secrets inside nested arrays of objects in extra", () => {
+		const input: Partial<ProviderConfig> = {
+			temperature: 0.3,
+			extra: {
+				endpoints: [
+					{
+						url: "https://a.example.com",
+						apiKey: "secret-a",
+						nested: [
+							{
+								label: "inner-1",
+								password: "inner-password",
+								accessToken: "inner-token",
+							},
+						],
+					},
+					[
+						{
+							url: "https://b.example.com",
+							secretAccessKey: "secret-b",
+							headers: { authorization: "Bearer b" },
+						},
+						"plain-entry",
+						42,
+					],
+				],
+			},
+		};
+
+		const sanitized = sanitizeProviderConfig(input);
+
+		expect(sanitized).toEqual({
+			temperature: 0.3,
+			extra: {
+				endpoints: [
+					{
+						url: "https://a.example.com",
+						nested: [{ label: "inner-1" }],
+					},
+					[{ url: "https://b.example.com" }, "plain-entry", 42],
+				],
+			},
+		});
+		// Ensure nested input was not mutated
+		expect((input.extra?.endpoints as Array<Record<string, unknown>>)[0].apiKey).toBe("secret-a");
+	});
+
+	it("should preserve tools definitions containing token or password parameter names intact", () => {
+		const tools: ProviderConfig["tools"] = [
+			{
+				type: "function",
+				function: {
+					name: "authenticate_user",
+					description: "Validate credentials",
+					parameters: {
+						type: "object",
+						properties: {
+							username: { type: "string" },
+							password: { type: "string", description: "User password" },
+							token: { type: "string", description: "MFA verification token" },
+						},
+						required: ["username", "password", "token"],
+					},
+				},
+			},
+		];
+
+		const sanitized = sanitizeProviderConfig({
+			apiKey: "sk-strip-me",
+			temperature: 0,
+			tools,
+		});
+
+		expect(sanitized).toEqual({
+			temperature: 0,
+			tools,
+		});
+	});
+});
+
+describe("ScoreRepository - subquery delete and atomic replaceRunScores", () => {
+	async function setupTwoRuns() {
+		const projectRepo = new ProjectRepository(db);
+		const project = await projectRepo.create({ name: "ScoreTest" });
+		const datasetRepo = new DatasetRepository(db);
+		const dataset = await datasetRepo.create({ projectId: project.id, name: "DS" });
+		const tcRepo = new TestCaseRepository(db);
+		const tc = await tcRepo.create({ datasetId: dataset.id, input: "Q", expected: "A" });
+		const providerRepo = new ProviderRepository(db);
+		const provider = await providerRepo.create({
+			projectId: project.id,
+			type: "openai",
+			name: "GPT",
+			model: "gpt-4o",
+		});
+		const runRepo = new EvalRunRepository(db);
+		const config = {
+			providerIds: [provider.id],
+			scorerConfigs: [],
+			concurrency: 1,
+			maxRetries: 0,
+			timeoutMs: 30000,
+		};
+		const run1 = await runRepo.create({
+			projectId: project.id,
+			datasetId: dataset.id,
+			config,
+			totalCases: 1,
+		});
+		const run2 = await runRepo.create({
+			projectId: project.id,
+			datasetId: dataset.id,
+			config,
+			totalCases: 1,
+		});
+		const resultRepo = new EvalResultRepository(db);
+		const res1 = await resultRepo.create({
+			runId: run1.id,
+			testCaseId: tc.id,
+			providerId: provider.id,
+			input: "Q",
+			output: "A",
+			expected: "A",
+			latencyMs: 50,
+			inputTokens: 5,
+			outputTokens: 5,
+			totalTokens: 10,
+		});
+		const res2 = await resultRepo.create({
+			runId: run2.id,
+			testCaseId: tc.id,
+			providerId: provider.id,
+			input: "Q",
+			output: "A",
+			expected: "A",
+			latencyMs: 50,
+			inputTokens: 5,
+			outputTokens: 5,
+			totalTokens: 10,
+		});
+
+		return { run1, run2, res1, res2 };
+	}
+
+	it("should only delete scores belonging to the specified runId", async () => {
+		const { run1, run2, res1, res2 } = await setupTwoRuns();
+		const scoreRepo = new ScoreRepository(db);
+
+		await scoreRepo.create(res1.id, {
+			scorerId: "exact-match",
+			scorerName: "Exact",
+			scorerType: "exact-match",
+			value: 1,
+		});
+		await scoreRepo.create(res2.id, {
+			scorerId: "exact-match",
+			scorerName: "Exact",
+			scorerType: "exact-match",
+			value: 0.5,
+		});
+
+		const deleted = await scoreRepo.deleteByRunId(run1.id);
+		expect(deleted).toBe(1);
+		expect(await scoreRepo.findByRunId(run1.id)).toEqual({});
+		expect((await scoreRepo.findByRunId(run2.id))[res2.id]).toHaveLength(1);
+	});
+
+	it("should atomically replace run scores and rollback on error", async () => {
+		const { run1, res1, res2 } = await setupTwoRuns();
+		const scoreRepo = new ScoreRepository(db);
+
+		await scoreRepo.create(res1.id, {
+			scorerId: "exact-match",
+			scorerName: "Exact",
+			scorerType: "exact-match",
+			value: 1,
+		});
+		await scoreRepo.create(res2.id, {
+			scorerId: "exact-match",
+			scorerName: "Exact",
+			scorerType: "exact-match",
+			value: 0.25,
+		});
+
+		// Replace run1 scores cleanly
+		await scoreRepo.replaceRunScores(run1.id, [
+			{
+				resultId: res1.id,
+				scores: [
+					{
+						scorerId: "contains",
+						scorerName: "Contains",
+						scorerType: "contains",
+						value: 0.8,
+					},
+					{
+						scorerId: "levenshtein",
+						scorerName: "Levenshtein",
+						scorerType: "levenshtein",
+						value: 0.9,
+					},
+				],
+			},
+		]);
+
+		const updated = await scoreRepo.findByResultId(res1.id);
+		expect(updated).toHaveLength(2);
+		expect(updated.map((s) => s.scorerId).sort()).toEqual(["contains", "levenshtein"]);
+		// Run2 untouched
+		expect(await scoreRepo.findByResultId(res2.id)).toHaveLength(1);
+
+		// Trigger UNIQUE constraint violation (duplicate scorerId for same resultId) — must rollback!
+		await expect(
+			scoreRepo.replaceRunScores(run1.id, [
+				{
+					resultId: res1.id,
+					scores: [
+						{
+							scorerId: "dup-scorer",
+							scorerName: "Dup",
+							scorerType: "exact-match",
+							value: 1,
+						},
+						{
+							scorerId: "dup-scorer",
+							scorerName: "Dup",
+							scorerType: "exact-match",
+							value: 0,
+						},
+					],
+				},
+			]),
+		).rejects.toThrow();
+
+		// Previous scores must still be intact after rollback
+		const afterRollback = await scoreRepo.findByResultId(res1.id);
+		expect(afterRollback).toHaveLength(2);
+		expect(afterRollback.map((s) => s.scorerId).sort()).toEqual(["contains", "levenshtein"]);
+	});
+});
+
+describe("EvalResultRepository - multi-trial support and Schema V4 -> V5 migration", () => {
+	it("should persist multiple trials per test case and enforce uniqueness per trialIndex", async () => {
+		const projectRepo = new ProjectRepository(db);
+		const project = await projectRepo.create({ name: "Trials" });
+		const datasetRepo = new DatasetRepository(db);
+		const dataset = await datasetRepo.create({ projectId: project.id, name: "DS" });
+		const tcRepo = new TestCaseRepository(db);
+		const tc = await tcRepo.create({ datasetId: dataset.id, input: "Q", expected: "A" });
+		const providerRepo = new ProviderRepository(db);
+		const provider = await providerRepo.create({
+			projectId: project.id,
+			type: "openai",
+			name: "GPT",
+			model: "gpt-4o",
+		});
+		const runRepo = new EvalRunRepository(db);
+		const run = await runRepo.create({
+			projectId: project.id,
+			datasetId: dataset.id,
+			config: {
+				providerIds: [provider.id],
+				scorerConfigs: [],
+				concurrency: 1,
+				maxRetries: 0,
+				timeoutMs: 30000,
+				trials: 3,
+			},
+			totalCases: 3,
+		});
+
+		const resultRepo = new EvalResultRepository(db);
+		const trial0 = await resultRepo.create({
+			runId: run.id,
+			testCaseId: tc.id,
+			providerId: provider.id,
+			input: "Q",
+			output: "A0",
+			expected: "A",
+			latencyMs: 100,
+			inputTokens: 10,
+			outputTokens: 5,
+			totalTokens: 15,
+		});
+		const trial1 = await resultRepo.create({
+			runId: run.id,
+			testCaseId: tc.id,
+			providerId: provider.id,
+			trialIndex: 1,
+			input: "Q",
+			output: "A1",
+			expected: "A",
+			latencyMs: 110,
+			inputTokens: 10,
+			outputTokens: 5,
+			totalTokens: 15,
+			toolCalls: [
+				{ id: "call_1", type: "function", function: { name: "search", arguments: '{"q":"a"}' } },
+			],
+		});
+
+		expect(trial0.trialIndex).toBe(0);
+		expect(trial1.trialIndex).toBe(1);
+		expect(trial1.toolCalls).toHaveLength(1);
+
+		const fetched = await resultRepo.findByRunId(run.id);
+		expect(fetched).toHaveLength(2);
+		expect(fetched.map((r) => r.trialIndex).sort()).toEqual([0, 1]);
+
+		// Duplicate (runId, testCaseId, providerId, trialIndex=1) must fail
+		await expect(
+			resultRepo.create({
+				runId: run.id,
+				testCaseId: tc.id,
+				providerId: provider.id,
+				trialIndex: 1,
+				input: "Q",
+				output: "dup",
+				expected: "A",
+				latencyMs: 120,
+				inputTokens: 10,
+				outputTokens: 5,
+				totalTokens: 15,
+			}),
+		).rejects.toThrow();
+	});
+
+	it("should migrate a Schema V4 database to V5 with trial_index and eval_runs indexes", async () => {
+		const v4Db = createInMemoryDB();
+		const now = new Date().toISOString();
+
+		// Build a realistic Schema V4 database (no trial_index, old 3-column idx_eval_results_unique)
+		v4Db.run(`CREATE TABLE schema_migrations (version INTEGER NOT NULL DEFAULT 0)`);
+		v4Db.run(`INSERT INTO schema_migrations (version) VALUES (4)`);
+		v4Db.run(
+			`CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+		);
+		v4Db.run(
+			`CREATE TABLE datasets (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, name TEXT NOT NULL, description TEXT, version INTEGER NOT NULL DEFAULT 1, content_hash TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+		);
+		v4Db.run(
+			`CREATE TABLE test_cases (id TEXT PRIMARY KEY, dataset_id TEXT NOT NULL REFERENCES datasets(id) ON DELETE CASCADE, input TEXT NOT NULL, expected TEXT NOT NULL, messages TEXT, context TEXT, tags TEXT, assert TEXT, order_index INTEGER NOT NULL DEFAULT 0)`,
+		);
+		v4Db.run(
+			`CREATE TABLE providers (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, type TEXT NOT NULL, name TEXT NOT NULL, model TEXT NOT NULL, config TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
+		);
+		v4Db.run(
+			`CREATE TABLE eval_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, dataset_id TEXT NOT NULL REFERENCES datasets(id) ON DELETE CASCADE, status TEXT NOT NULL DEFAULT 'pending', config TEXT, total_cases INTEGER NOT NULL DEFAULT 0, completed_cases INTEGER NOT NULL DEFAULT 0, failed_cases INTEGER NOT NULL DEFAULT 0, total_cost REAL, total_tokens INTEGER, avg_latency_ms REAL, tags TEXT, dataset_version INTEGER, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, completed_at TEXT)`,
+		);
+		v4Db.run(
+			`CREATE TABLE eval_results (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES eval_runs(id) ON DELETE CASCADE, test_case_id TEXT NOT NULL REFERENCES test_cases(id) ON DELETE CASCADE, provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE, input TEXT NOT NULL, output TEXT NOT NULL, expected TEXT NOT NULL, error TEXT, latency_ms REAL NOT NULL DEFAULT 0, time_to_first_token_ms REAL, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0, cost REAL, raw_response TEXT, tool_calls TEXT, created_at TEXT NOT NULL)`,
+		);
+		v4Db.run(
+			`CREATE TABLE scores (id TEXT PRIMARY KEY, result_id TEXT NOT NULL REFERENCES eval_results(id) ON DELETE CASCADE, scorer_id TEXT NOT NULL, scorer_name TEXT NOT NULL, scorer_type TEXT NOT NULL, value REAL NOT NULL, raw_value REAL, reason TEXT, metadata TEXT)`,
+		);
+		v4Db.run(
+			`CREATE TABLE cost_records (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES eval_runs(id) ON DELETE CASCADE, provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE, model TEXT NOT NULL, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0, total_tokens INTEGER NOT NULL DEFAULT 0, input_cost REAL NOT NULL DEFAULT 0, output_cost REAL NOT NULL DEFAULT 0, total_cost REAL NOT NULL DEFAULT 0, created_at TEXT NOT NULL)`,
+		);
+		v4Db.run(
+			`CREATE TABLE cache_entries (id TEXT PRIMARY KEY, cache_key TEXT NOT NULL, model TEXT NOT NULL, input TEXT NOT NULL, output TEXT NOT NULL, token_usage TEXT, latency_ms REAL, created_at TEXT NOT NULL, expires_at TEXT, hits INTEGER NOT NULL DEFAULT 0, tool_calls TEXT)`,
+		);
+		v4Db.run(
+			`CREATE TABLE eval_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES eval_runs(id) ON DELETE CASCADE, event_type TEXT NOT NULL, payload TEXT NOT NULL, timestamp TEXT NOT NULL)`,
+		);
+		v4Db.run(
+			`CREATE UNIQUE INDEX idx_eval_results_unique ON eval_results(run_id, test_case_id, provider_id)`,
+		);
+
+		// Seed existing V4 row
+		v4Db.run(`INSERT INTO projects VALUES ('p1', 'Proj', NULL, '${now}', '${now}')`);
+		v4Db.run(`INSERT INTO datasets VALUES ('d1', 'p1', 'DS', NULL, 1, NULL, '${now}', '${now}')`);
+		v4Db.run(`INSERT INTO test_cases VALUES ('tc1', 'd1', 'Q', 'A', NULL, NULL, NULL, NULL, 0)`);
+		v4Db.run(
+			`INSERT INTO providers VALUES ('prov1', 'p1', 'openai', 'GPT', 'gpt-4o', NULL, '${now}', '${now}')`,
+		);
+		v4Db.run(
+			`INSERT INTO eval_runs VALUES ('r1', 'p1', 'd1', 'completed', '{}', 1, 1, 0, NULL, NULL, NULL, NULL, 1, '${now}', '${now}', '${now}')`,
+		);
+		v4Db.run(
+			`INSERT INTO eval_results VALUES ('res1', 'r1', 'tc1', 'prov1', 'Q', 'A', 'A', NULL, 100, 20, 10, 5, 15, 0.001, NULL, NULL, '${now}')`,
+		);
+
+		// Run migration V4 -> V5
+		initializeDB(v4Db);
+
+		const version = v4Db.get(`SELECT version FROM schema_migrations LIMIT 1`) as {
+			version: number;
+		};
+		expect(version.version).toBe(5);
+
+		// Existing row has trial_index = 0
+		const resultRepo = new EvalResultRepository(v4Db);
+		const existing = await resultRepo.findById("res1");
+		expect(existing?.trialIndex).toBe(0);
+
+		// Inserting trialIndex = 1 for the same (run_id, test_case_id, provider_id) now succeeds
+		const secondTrial = await resultRepo.create({
+			runId: "r1",
+			testCaseId: "tc1",
+			providerId: "prov1",
+			trialIndex: 1,
+			input: "Q",
+			output: "A2",
+			expected: "A",
+			latencyMs: 90,
+			inputTokens: 10,
+			outputTokens: 5,
+			totalTokens: 15,
+		});
+		expect(secondTrial.trialIndex).toBe(1);
+
+		// Verify the 3 new eval_runs indexes exist
+		const indexes = v4Db.all(
+			`SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='eval_runs'`,
+		) as Array<{ name: string }>;
+		const indexNames = indexes.map((i) => i.name);
+		expect(indexNames).toContain("idx_eval_runs_project_created");
+		expect(indexNames).toContain("idx_eval_runs_created_at");
+		expect(indexNames).toContain("idx_eval_runs_status");
+
+		closeDB(v4Db);
 	});
 });
