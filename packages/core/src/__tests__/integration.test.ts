@@ -13,7 +13,7 @@ import {
 	ScoreRepository,
 	TestCaseRepository,
 } from "@llmbench/db";
-import type { EvalEvent } from "@llmbench/types";
+import type { EvalEvent, IScorer } from "@llmbench/types";
 import { describe, expect, it, vi } from "vitest";
 import { CostCalculator } from "../cost/cost-calculator.js";
 import { CacheManager } from "../engine/cache-manager.js";
@@ -506,6 +506,373 @@ describe("Integration: full evaluation pipeline", () => {
 			expect(payload.type).toBe(ev.eventType);
 			expect(payload.runId).toBe(run.id);
 		}
+	});
+
+	it("should emit accurate avgScore on run:completed and memoize outputIndependent scorers across providers/trials", async () => {
+		const db = createInMemoryDB();
+		initializeDB(db);
+
+		const projectRepo = new ProjectRepository(db);
+		const datasetRepo = new DatasetRepository(db);
+		const testCaseRepo = new TestCaseRepository(db);
+		const providerRepo = new ProviderRepository(db);
+		const evalRunRepo = new EvalRunRepository(db);
+		const evalResultRepo = new EvalResultRepository(db);
+		const scoreRepo = new ScoreRepository(db);
+		const costRecordRepo = new CostRecordRepository(db);
+
+		const project = await projectRepo.create({ name: "Memo Project" });
+		const dataset = await datasetRepo.create({ projectId: project.id, name: "Memo Dataset" });
+		const tc = await testCaseRepo.create({
+			datasetId: dataset.id,
+			input: "Capital of {{country}}?",
+			expected: "Paris",
+			context: { country: "France" },
+		});
+
+		const prov1 = await providerRepo.create({
+			projectId: project.id,
+			type: "custom",
+			name: "P1",
+			model: "m1",
+		});
+		const prov2 = await providerRepo.create({
+			projectId: project.id,
+			type: "custom",
+			name: "P2",
+			model: "m2",
+		});
+
+		const p1 = new CustomProvider({ type: "custom", name: "P1", model: "m1" }, async () => ({
+			output: "Paris",
+			latencyMs: 20,
+			tokenUsage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 },
+		}));
+		const p2 = new CustomProvider({ type: "custom", name: "P2", model: "m2" }, async () => ({
+			output: "Lyon",
+			latencyMs: 30,
+			tokenUsage: { inputTokens: 5, outputTokens: 2, totalTokens: 7 },
+		}));
+
+		let capturedInput: string | undefined;
+		const independentSpy = vi.fn(async (_out: string, _exp: string, input?: string) => {
+			capturedInput = input;
+			await new Promise((r) => setTimeout(r, 10));
+			return {
+				scorerId: "ctx-prec",
+				scorerName: "Context Precision",
+				scorerType: "context-precision" as const,
+				value: 0.8,
+			};
+		});
+		const independentScorer: IScorer = {
+			id: "ctx-prec",
+			name: "Context Precision",
+			type: "context-precision",
+			outputIndependent: true,
+			score: independentSpy,
+		};
+
+		const engine = new EvaluationEngine({
+			providers: new Map([
+				[prov1.id, p1],
+				[prov2.id, p2],
+			]),
+			scorers: [new ExactMatchScorer(), independentScorer],
+			evalRunRepo,
+			evalResultRepo,
+			scoreRepo,
+			costRecordRepo,
+			costCalculator: new CostCalculator(),
+		});
+
+		const events: EvalEvent[] = [];
+		engine.onEvent((e) => events.push(e));
+
+		const run = await evalRunRepo.create({
+			projectId: project.id,
+			datasetId: dataset.id,
+			config: {
+				providerIds: [prov1.id, prov2.id],
+				scorerConfigs: [],
+				concurrency: 4,
+				maxRetries: 0,
+				timeoutMs: 5000,
+				trials: 2,
+			},
+			totalCases: 4,
+		});
+
+		await engine.execute(run, [tc]);
+
+		// 2 providers x 2 trials = 4 cases, yet outputIndependent scorer invoked ONCE
+		expect(independentSpy).toHaveBeenCalledTimes(1);
+		// Interpolated input passed to scorer and persisted
+		expect(capturedInput).toBe("Capital of France?");
+
+		const results = await evalResultRepo.findByRunId(run.id);
+		expect(results).toHaveLength(4);
+		expect(results[0].input).toBe("Capital of France?");
+
+		// Scores: P1 (2 trials) -> Exact=1, Indep=0.8; P2 (2 trials) -> Exact=0, Indep=0.8
+		// Sum = 2*(1+0.8) + 2*(0+0.8) = 5.2 across 8 scores -> avg = 0.65
+		const completed = events.find((e) => e.type === "run:completed");
+		expect(completed).toBeDefined();
+		if (completed?.type === "run:completed") {
+			expect(completed.avgScore).toBeCloseTo(0.65, 6);
+		}
+	});
+
+	it("should report zero cost, skip CostRecord, and exclude cached latency from avgLatencyMs on cache hits", async () => {
+		const db = createInMemoryDB();
+		initializeDB(db);
+
+		const projectRepo = new ProjectRepository(db);
+		const datasetRepo = new DatasetRepository(db);
+		const testCaseRepo = new TestCaseRepository(db);
+		const providerRepo = new ProviderRepository(db);
+		const evalRunRepo = new EvalRunRepository(db);
+		const evalResultRepo = new EvalResultRepository(db);
+		const scoreRepo = new ScoreRepository(db);
+		const costRecordRepo = new CostRecordRepository(db);
+		const cacheRepo = new CacheRepository(db);
+
+		const project = await projectRepo.create({ name: "Cache Accounting" });
+		const dataset = await datasetRepo.create({ projectId: project.id, name: "DS" });
+		const tc1 = await testCaseRepo.create({ datasetId: dataset.id, input: "Q1", expected: "A1" });
+		const tc2 = await testCaseRepo.create({ datasetId: dataset.id, input: "Q2", expected: "A2" });
+
+		const provRecord = await providerRepo.create({
+			projectId: project.id,
+			type: "openai",
+			name: "P1",
+			model: "gpt-4o",
+		});
+
+		const provider = new CustomProvider(
+			{ type: "openai", name: "P1", model: "gpt-4o", temperature: 0.2 },
+			async (input) => ({
+				output: input === "Q1" ? "A1" : "A2",
+				latencyMs: 200,
+				tokenUsage: { inputTokens: 1000, outputTokens: 500, totalTokens: 1500 },
+			}),
+		);
+
+		const cacheManager = new CacheManager(cacheRepo);
+		const engine1 = new EvaluationEngine({
+			providers: new Map([[provRecord.id, provider]]),
+			scorers: [new ExactMatchScorer()],
+			evalRunRepo,
+			evalResultRepo,
+			scoreRepo,
+			costRecordRepo,
+			costCalculator: new CostCalculator(),
+			cacheManager,
+		});
+
+		const run1 = await evalRunRepo.create({
+			projectId: project.id,
+			datasetId: dataset.id,
+			config: {
+				providerIds: [provRecord.id],
+				scorerConfigs: [],
+				concurrency: 1,
+				maxRetries: 0,
+				timeoutMs: 5000,
+			},
+			totalCases: 1,
+		});
+		// Prime cache for tc1 only
+		await engine1.execute(run1, [tc1]);
+
+		// Second run: tc1 is cached (0ms, $0), tc2 is uncached (200ms, >$0)
+		const engine2 = new EvaluationEngine({
+			providers: new Map([[provRecord.id, provider]]),
+			scorers: [new ExactMatchScorer()],
+			evalRunRepo,
+			evalResultRepo,
+			scoreRepo,
+			costRecordRepo,
+			costCalculator: new CostCalculator(),
+			cacheManager,
+		});
+		const run2 = await evalRunRepo.create({
+			projectId: project.id,
+			datasetId: dataset.id,
+			config: {
+				providerIds: [provRecord.id],
+				scorerConfigs: [],
+				concurrency: 1,
+				maxRetries: 0,
+				timeoutMs: 5000,
+			},
+			totalCases: 2,
+		});
+		await engine2.execute(run2, [tc1, tc2]);
+
+		const finalRun2 = await evalRunRepo.findById(run2.id);
+		expect(engine2.getCacheHits()).toBe(1);
+		// avgLatencyMs excludes cached 0ms entry -> stays 200ms (not 100ms!)
+		expect(finalRun2?.avgLatencyMs).toBe(200);
+
+		const run2Results = await evalResultRepo.findByRunId(run2.id);
+		const cachedResult = run2Results.find((r) => r.testCaseId === tc1.id);
+		expect(cachedResult?.cost).toBe(0);
+
+		// Only 1 CostRecord created for run2 (for the uncached tc2)
+		const run2Costs = await costRecordRepo.findByRunId(run2.id);
+		expect(run2Costs).toHaveLength(1);
+
+		// Third run: all cached -> avgLatencyMs is 0 and no CostRecords
+		const engine3 = new EvaluationEngine({
+			providers: new Map([[provRecord.id, provider]]),
+			scorers: [new ExactMatchScorer()],
+			evalRunRepo,
+			evalResultRepo,
+			scoreRepo,
+			costRecordRepo,
+			costCalculator: new CostCalculator(),
+			cacheManager,
+		});
+		const run3 = await evalRunRepo.create({
+			projectId: project.id,
+			datasetId: dataset.id,
+			config: {
+				providerIds: [provRecord.id],
+				scorerConfigs: [],
+				concurrency: 1,
+				maxRetries: 0,
+				timeoutMs: 5000,
+			},
+			totalCases: 2,
+		});
+		await engine3.execute(run3, [tc1, tc2]);
+
+		const finalRun3 = await evalRunRepo.findById(run3.id);
+		expect(finalRun3?.avgLatencyMs).toBe(0);
+		expect(finalRun3?.totalCost).toBe(0);
+		expect(await costRecordRepo.findByRunId(run3.id)).toHaveLength(0);
+	});
+
+	it("should handle scorer exceptions without duplicate-row UNIQUE crashes, handle duplicate inline assertions, empty datasets, and missing providers", async () => {
+		const db = createInMemoryDB();
+		initializeDB(db);
+
+		const projectRepo = new ProjectRepository(db);
+		const datasetRepo = new DatasetRepository(db);
+		const testCaseRepo = new TestCaseRepository(db);
+		const providerRepo = new ProviderRepository(db);
+		const evalRunRepo = new EvalRunRepository(db);
+		const evalResultRepo = new EvalResultRepository(db);
+		const scoreRepo = new ScoreRepository(db);
+		const costRecordRepo = new CostRecordRepository(db);
+
+		const project = await projectRepo.create({ name: "Edge Cases" });
+		const dataset = await datasetRepo.create({ projectId: project.id, name: "DS" });
+		const tcDup = await testCaseRepo.create({
+			datasetId: dataset.id,
+			input: "Say hello world",
+			expected: "",
+			assert: [
+				{ type: "contains", value: "hello" },
+				{ type: "contains", value: "world" },
+			],
+		});
+		const tcThrow = await testCaseRepo.create({
+			datasetId: dataset.id,
+			input: "Trigger scorer throw",
+			expected: "ok",
+		});
+
+		const provRecord = await providerRepo.create({
+			projectId: project.id,
+			type: "custom",
+			name: "P1",
+			model: "m1",
+		});
+		const provider = new CustomProvider({ type: "custom", name: "P1", model: "m1" }, async () => ({
+			output: "hello world",
+			latencyMs: 10,
+			tokenUsage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+		}));
+
+		// 1. Scorer that throws -> inserts single failed row cleanly
+		const throwingScorer: IScorer = {
+			id: "boom",
+			name: "Boom",
+			type: "custom",
+			async score() {
+				throw new Error("Scorer exploded");
+			},
+		};
+		const engine1 = new EvaluationEngine({
+			providers: new Map([[provRecord.id, provider]]),
+			scorers: [throwingScorer],
+			evalRunRepo,
+			evalResultRepo,
+			scoreRepo,
+			costRecordRepo,
+			costCalculator: new CostCalculator(),
+		});
+		const run1 = await evalRunRepo.create({
+			projectId: project.id,
+			datasetId: dataset.id,
+			config: {
+				providerIds: [provRecord.id],
+				scorerConfigs: [],
+				concurrency: 1,
+				maxRetries: 0,
+				timeoutMs: 5000,
+			},
+			totalCases: 2,
+		});
+		await engine1.execute(run1, [tcDup, tcThrow]);
+		const run1Results = await evalResultRepo.findByRunId(run1.id);
+		expect(run1Results).toHaveLength(2);
+		const dupResult = run1Results.find((r) => r.testCaseId === tcDup.id);
+		const throwResult = run1Results.find((r) => r.testCaseId === tcThrow.id);
+		expect(dupResult?.error).toBeUndefined();
+		expect(await scoreRepo.findByResultId(dupResult?.id as string)).toHaveLength(2);
+		expect(throwResult?.error).toBe("Scorer exploded");
+
+		// 2. Empty dataset marks run completed (not failed)
+		const runEmpty = await evalRunRepo.create({
+			projectId: project.id,
+			datasetId: dataset.id,
+			config: {
+				providerIds: [provRecord.id],
+				scorerConfigs: [],
+				concurrency: 1,
+				maxRetries: 0,
+				timeoutMs: 5000,
+			},
+			totalCases: 0,
+		});
+		await engine1.execute(runEmpty, []);
+		expect((await evalRunRepo.findById(runEmpty.id))?.status).toBe("completed");
+
+		// 3. Missing provider emits run:progress and updates DB progress
+		const progressEvents: EvalEvent[] = [];
+		engine1.onEvent((e) => {
+			if (e.type === "run:progress") progressEvents.push(e);
+		});
+		const runMissing = await evalRunRepo.create({
+			projectId: project.id,
+			datasetId: dataset.id,
+			config: {
+				providerIds: ["missing-provider-id"],
+				scorerConfigs: [],
+				concurrency: 1,
+				maxRetries: 0,
+				timeoutMs: 5000,
+			},
+			totalCases: 1,
+		});
+		await engine1.execute(runMissing, [tcThrow]);
+		expect(progressEvents).toHaveLength(1);
+		const finalMissing = await evalRunRepo.findById(runMissing.id);
+		expect(finalMissing?.failedCases).toBe(1);
+		expect(finalMissing?.status).toBe("failed");
 	});
 });
 
