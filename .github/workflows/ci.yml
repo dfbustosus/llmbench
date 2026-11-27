@@ -86,4 +86,4 @@ jobs:
           }
 
       - name: Verify lockfile integrity
-        run: pnpm install --frozen-lockfile --ignore-scripts 2>&1 | head -5
+        run: pnpm install --frozen-lockfile --ignore-scripts
