@@ -16,6 +16,8 @@ export interface LLMBenchConfig {
 		concurrency?: number;
 		maxRetries?: number;
 		timeoutMs?: number;
+		trials?: number;
+		passThreshold?: number;
 	};
 
 	/** CI gate thresholds. When configured, CLI commands exit 1 on violations. */
