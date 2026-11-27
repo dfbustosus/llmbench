@@ -74,20 +74,13 @@ export class TestCaseRepository {
 		// SQLite has a ~32766 bind variable limit. With 10 columns per row,
 		// insert in chunks of 500 to stay well under the limit.
 		// Wrapped in a transaction so all chunks commit or none do.
-		const CHUNK_SIZE = BATCH_CHUNK_SIZE;
-		this.db.run(/* sql */ `BEGIN TRANSACTION`);
-		try {
-			for (let i = 0; i < records.length; i += CHUNK_SIZE) {
-				this.db
-					.insert(testCases)
-					.values(records.slice(i, i + CHUNK_SIZE))
+		this.db.transaction((tx) => {
+			for (let i = 0; i < records.length; i += BATCH_CHUNK_SIZE) {
+				tx.insert(testCases)
+					.values(records.slice(i, i + BATCH_CHUNK_SIZE))
 					.run();
 			}
-			this.db.run(/* sql */ `COMMIT`);
-		} catch (e) {
-			this.db.run(/* sql */ `ROLLBACK`);
-			throw e;
-		}
+		});
 
 		return records.map((r, i) => ({
 			id: r.id,
