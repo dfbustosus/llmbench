@@ -14,9 +14,12 @@ import {
 	mergeWithDefaults,
 	ThresholdGate,
 } from "@llmbench/core";
+import { computeLatencyPercentiles, computeRunPassAtK } from "@llmbench/core/engine";
+import type { LLMBenchDB } from "@llmbench/db";
 import {
 	CacheRepository,
 	CostRecordRepository,
+	closeDB,
 	createDB,
 	DatasetRepository,
 	EvalResultRepository,
@@ -26,6 +29,7 @@ import {
 	ProjectRepository,
 	ProviderRepository,
 	ScoreRepository,
+	sanitizeProviderConfig,
 	TestCaseRepository,
 } from "@llmbench/db";
 import type { CIGateConfig, EvalRun, GateResult, IScorer } from "@llmbench/types";
@@ -103,11 +107,41 @@ function computeContentHash(
 	return createHash("sha256").update(canonical).digest("hex");
 }
 
+export function parseTrials(
+	cliValue: string | undefined,
+	configDefault: number | undefined,
+): number {
+	if (cliValue !== undefined && cliValue.trim() === "") {
+		throw new Error("--trials must be a positive integer");
+	}
+	const value = cliValue !== undefined ? Number(cliValue) : (configDefault ?? 1);
+	if (!Number.isInteger(value) || value < 1) {
+		throw new Error("--trials must be a positive integer");
+	}
+	return value;
+}
+
+export function parsePassThreshold(
+	cliValue: string | undefined,
+	configDefault: number | undefined,
+): number {
+	if (cliValue !== undefined && cliValue.trim() === "") {
+		throw new Error("--pass-threshold must be a number between 0 and 1");
+	}
+	const value = cliValue !== undefined ? Number(cliValue) : (configDefault ?? 0.5);
+	if (!Number.isFinite(value) || value < 0 || value > 1) {
+		throw new Error("--pass-threshold must be a number between 0 and 1");
+	}
+	return value;
+}
+
 export const runCommand = new Command("run")
 	.description("Run an evaluation")
 	.requiredOption("-d, --dataset <path>", "Path to dataset file (.json, .yaml, .yml)")
 	.option("-c, --config <path>", "Path to config file")
 	.option("--concurrency <number>", "Concurrency level", "5")
+	.option("--trials <number>", "Number of trials per test case for pass@k (default: 1)")
+	.option("--pass-threshold <number>", "Score threshold (0-1) for pass@k (default: 0.5)")
 	.option("--tags <tags>", "Comma-separated tags")
 	.option("--threshold <score>", "Minimum average score threshold (0-1); exits 1 on failure")
 	.option("--max-failure-rate <rate>", "Maximum failure rate (0-1); exits 1 if exceeded")
@@ -118,14 +152,21 @@ export const runCommand = new Command("run")
 	.action(async (options) => {
 		const isJson = !!options.json;
 		const spinner = isJson ? null : ora("Loading configuration...").start();
+		let db: LLMBenchDB | undefined;
+		let exitCode = 0;
 
 		try {
 			const config = mergeWithDefaults(await loadConfig(options.config));
 			if (spinner) spinner.text = "Initializing database...";
 
 			const gateConfig = buildGateConfig(config.gate, options.threshold, options.maxFailureRate);
+			const trials = parseTrials(options.trials, config.defaults?.trials);
+			const passThreshold = parsePassThreshold(
+				options.passThreshold,
+				config.defaults?.passThreshold,
+			);
 
-			const db = createDB(config.dbPath);
+			db = createDB(config.dbPath);
 			initializeDB(db);
 
 			const projectRepo = new ProjectRepository(db);
@@ -263,7 +304,7 @@ export const runCommand = new Command("run")
 						type: pc.type,
 						name: pc.name,
 						model: pc.model,
-						config: pc,
+						config: sanitizeProviderConfig(pc),
 					});
 				}
 				providerIds.push(providerRecord.id);
@@ -294,8 +335,10 @@ export const runCommand = new Command("run")
 					concurrency: Number(options.concurrency) || config.defaults?.concurrency || 5,
 					maxRetries: config.defaults?.maxRetries || 3,
 					timeoutMs: config.defaults?.timeoutMs || 30000,
+					trials,
+					passThreshold,
 				},
-				totalCases: testCases.length * providerIds.length,
+				totalCases: testCases.length * providerIds.length * trials,
 				tags: options.tags?.split(","),
 				datasetVersion: dataset.version,
 			});
@@ -379,6 +422,11 @@ export const runCommand = new Command("run")
 			const cacheHitCount = engine.getCacheHits();
 
 			const scorerAvgs = computeScorerAverages(scoresByResult);
+			const latencyPercentiles = computeLatencyPercentiles(
+				results.filter((r) => !r.error).map((r) => r.latencyMs),
+			);
+			const passAtK =
+				trials > 1 ? computeRunPassAtK(results, scoresByResult, { passThreshold }) : undefined;
 
 			if (isJson) {
 				const output = {
@@ -389,6 +437,8 @@ export const runCommand = new Command("run")
 					failedCases: finalRun?.failedCases,
 					totalCost: finalRun?.totalCost ?? null,
 					avgLatencyMs: finalRun?.avgLatencyMs ?? null,
+					...(latencyPercentiles ? { latencyPercentiles } : {}),
+					...(passAtK ? { passAtK } : {}),
 					scores: scorerAvgs,
 					cacheHits: cacheHitCount,
 					...(gateResult ? { gate: gateResult } : {}),
@@ -414,6 +464,25 @@ export const runCommand = new Command("run")
 				}
 				if (finalRun?.avgLatencyMs) {
 					console.log(`  Avg latency: ${finalRun.avgLatencyMs.toFixed(0)}ms`);
+				}
+				if (latencyPercentiles) {
+					console.log(
+						`  Latency p50/p95/p99: ${latencyPercentiles.p50.toFixed(0)}ms / ${latencyPercentiles.p95.toFixed(0)}ms / ${latencyPercentiles.p99.toFixed(0)}ms`,
+					);
+				}
+				if (passAtK) {
+					const passAtKEntries = Object.entries(passAtK.passAtK)
+						.map(([k, val]) => `pass@${k}=${(val * 100).toFixed(1)}%`)
+						.join(", ");
+					const passPowerKEntries = Object.entries(passAtK.passPowerK)
+						.map(([k, val]) => `pass^${k}=${(val * 100).toFixed(1)}%`)
+						.join(", ");
+					console.log(
+						`  Pass@k (n=${passAtK.trials}, threshold=${passAtK.passThreshold}): ${passAtKEntries}`,
+					);
+					if (passPowerKEntries) {
+						console.log(`  Pass^k (consistency): ${passPowerKEntries}`);
+					}
 				}
 				if (cacheHitCount > 0) {
 					console.log(`  Cache: ${cacheHitCount} of ${finalRun?.totalCases ?? 0} from cache`);
@@ -445,7 +514,7 @@ export const runCommand = new Command("run")
 			}
 
 			if (gateResult && !gateResult.passed) {
-				process.exit(1);
+				exitCode = 1;
 			}
 		} catch (error) {
 			if (spinner) spinner.fail("Evaluation failed");
@@ -460,6 +529,14 @@ export const runCommand = new Command("run")
 			} else {
 				console.error(chalk.red(error instanceof Error ? error.message : String(error)));
 			}
-			process.exit(1);
+			exitCode = 1;
+		} finally {
+			if (db) {
+				closeDB(db);
+			}
+		}
+
+		if (exitCode !== 0) {
+			process.exit(exitCode);
 		}
 	});
