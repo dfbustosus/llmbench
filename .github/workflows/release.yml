@@ -26,7 +26,34 @@ jobs:
           node-version-file: ".nvmrc"
           cache: "pnpm"
           registry-url: "https://registry.npmjs.org"
+      - name: Verify workspace versions match release tag
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const expected = (process.env.GITHUB_REF_NAME || "").replace(/^v/, "");
+            if (!expected) {
+              console.error("Missing GITHUB_REF_NAME");
+              process.exit(1);
+            }
+            const manifests = [
+              "packages/types/package.json",
+              "packages/db/package.json",
+              "packages/core/package.json",
+              "packages/ui/package.json",
+              "apps/cli/package.json",
+              "apps/web/package.json",
+            ];
+            for (const file of manifests) {
+              const pkg = JSON.parse(fs.readFileSync(file, "utf8"));
+              if (pkg.version !== expected) {
+                console.error(`Version mismatch in ${file}: expected ${expected}, found ${pkg.version}`);
+                process.exit(1);
+              }
+            }
+            console.log(`All ${manifests.length} workspace manifests match v${expected}`);
+          '
       - run: pnpm install --frozen-lockfile
+      - run: pnpm audit --audit-level=high
       - run: pnpm lint
       - run: pnpm build
       - run: pnpm test
