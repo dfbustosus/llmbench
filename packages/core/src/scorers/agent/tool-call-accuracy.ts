@@ -54,30 +54,38 @@ export class ToolCallAccuracyScorer implements IScorer {
 		let matched = 0;
 
 		for (const exp of expected) {
-			const expArgs = parseArguments(exp.function.arguments);
+			const hasExpectedArgs =
+				exp.function.arguments !== undefined && exp.function.arguments.trim().length > 0;
+			const expArgs = hasExpectedArgs ? parseArguments(exp.function.arguments) : undefined;
+			const expArgsMalformed =
+				hasExpectedArgs && expArgs === null && exp.function.arguments?.trim() !== "null";
 			let found = false;
 
-			for (let i = 0; i < actual.length; i++) {
-				if (used.has(i)) continue;
+			if (!expArgsMalformed) {
+				for (let i = 0; i < actual.length; i++) {
+					if (used.has(i)) continue;
 
-				if (actual[i].function.name !== exp.function.name) continue;
+					if (actual[i].function.name !== exp.function.name) continue;
 
-				// If expected has arguments, compare them
-				if (exp.function.arguments !== undefined && exp.function.arguments.trim().length > 0) {
-					const actArgs = parseArguments(actual[i].function.arguments);
-					if (!deepEqual(expArgs, actArgs)) continue;
+					// If expected has arguments, compare them (guard against unparseable arguments)
+					if (hasExpectedArgs) {
+						const actRaw = actual[i].function.arguments;
+						const actArgs = parseArguments(actRaw);
+						if (actArgs === null && (actRaw ?? "").trim() !== "null") continue;
+						if (!deepEqual(expArgs, actArgs)) continue;
+					}
+
+					// Match found
+					used.add(i);
+					matched++;
+					found = true;
+					details.push({
+						expected: exp.function.name,
+						matched: true,
+						matchedWith: actual[i].function.name,
+					});
+					break;
 				}
-
-				// Match found
-				used.add(i);
-				matched++;
-				found = true;
-				details.push({
-					expected: exp.function.name,
-					matched: true,
-					matchedWith: actual[i].function.name,
-				});
-				break;
 			}
 
 			if (!found) {
