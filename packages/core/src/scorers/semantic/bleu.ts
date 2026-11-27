@@ -14,8 +14,9 @@ export class BleuScorer implements IScorer {
 	private weights: number[];
 
 	constructor(options?: BleuOptions) {
-		this.maxN = options?.maxN ?? 4;
-		this.weights = options?.weights ?? Array(this.maxN).fill(1 / this.maxN);
+		const rawMaxN = options?.maxN ?? 4;
+		this.maxN = Number.isInteger(rawMaxN) && rawMaxN >= 1 ? rawMaxN : 4;
+		this.weights = normalizeWeights(options?.weights, this.maxN);
 	}
 
 	async score(output: string, expected: string): Promise<ScoreResult> {
@@ -44,12 +45,15 @@ export class BleuScorer implements IScorer {
 		let allPositive = true;
 
 		for (let n = 1; n <= this.maxN; n++) {
+			const weight = this.weights[n - 1];
 			const candNgrams = getNgrams(candidateTokens, n);
 			const refNgrams = getNgrams(referenceTokens, n);
 
 			if (candNgrams.length === 0) {
 				precisions.push(0);
-				allPositive = false;
+				if (weight > 0) {
+					allPositive = false;
+				}
 				continue;
 			}
 
@@ -64,14 +68,16 @@ export class BleuScorer implements IScorer {
 			const precision = clipped / candNgrams.length;
 			precisions.push(precision);
 
-			if (precision === 0) {
-				allPositive = false;
-			} else {
-				logSum += this.weights[n - 1] * Math.log(precision);
+			if (weight > 0) {
+				if (precision === 0) {
+					allPositive = false;
+				} else {
+					logSum += weight * Math.log(precision);
+				}
 			}
 		}
 
-		const value = allPositive ? bp * Math.exp(logSum) : 0;
+		const value = allPositive && Number.isFinite(logSum) ? bp * Math.exp(logSum) : 0;
 
 		return this.result(value, bp, precisions, candidateTokens.length, referenceTokens.length);
 	}
@@ -83,14 +89,33 @@ export class BleuScorer implements IScorer {
 		candidateLength: number,
 		referenceLength: number,
 	): ScoreResult {
+		const safeValue = Number.isFinite(value) ? value : 0;
 		return {
 			scorerId: this.id,
 			scorerName: this.name,
 			scorerType: this.type,
-			value: Math.max(0, Math.min(1, value)),
-			rawValue: value,
-			reason: `BLEU score: ${value.toFixed(4)}`,
+			value: Math.max(0, Math.min(1, safeValue)),
+			rawValue: safeValue,
+			reason: `BLEU score: ${safeValue.toFixed(4)}`,
 			metadata: { brevityPenalty, ngramPrecisions, candidateLength, referenceLength },
 		};
 	}
+}
+
+function normalizeWeights(weights: number[] | undefined, maxN: number): number[] {
+	if (!Array.isArray(weights) || weights.length === 0) {
+		return Array(maxN).fill(1 / maxN);
+	}
+
+	const padded = Array.from({ length: maxN }, (_, i) => {
+		const w = weights[i];
+		return typeof w === "number" && Number.isFinite(w) && w >= 0 ? w : 0;
+	});
+
+	const sum = padded.reduce((acc, w) => acc + w, 0);
+	if (sum <= 0) {
+		return Array(maxN).fill(1 / maxN);
+	}
+
+	return padded.map((w) => w / sum);
 }
