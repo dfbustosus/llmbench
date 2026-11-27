@@ -27,10 +27,15 @@ export interface LatencyComparison {
 	avgLatencyB: number;
 	delta: number;
 	percentChange: number;
+	p50LatencyA?: number;
+	p50LatencyB?: number;
+	p95LatencyA?: number;
+	p95LatencyB?: number;
 }
 
 export interface Regression {
 	testCaseId: string;
+	providerId?: string;
 	scorerName: string;
 	scoreA: number;
 	scoreB: number;
