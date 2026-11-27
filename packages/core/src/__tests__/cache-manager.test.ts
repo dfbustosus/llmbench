@@ -343,5 +343,57 @@ describe("CacheManager", () => {
 				}),
 			);
 		});
+
+		it("should ignore non-positive or non-finite ttlHours", async () => {
+			const response = {
+				output: "Hi",
+				latencyMs: 100,
+				tokenUsage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+			};
+
+			for (const badTtl of [0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
+				const localRepo = createMockRepo();
+				const c = new CacheManager(localRepo as never, { ttlHours: badTtl });
+				await c.set("p1", "gpt-4", "Hello", undefined, response);
+				expect(localRepo.create).toHaveBeenCalledWith(
+					expect.objectContaining({ expiresAt: undefined }),
+				);
+			}
+		});
+	});
+
+	describe("trialIndex", () => {
+		it("should keep trialIndex=0 identical to undefined for single-trial compatibility", () => {
+			const keyUndef = cache.computeKey("p1", "gpt-4", "Hello", { temperature: 0.7 });
+			const keyZero = cache.computeKey("p1", "gpt-4", "Hello", { temperature: 0.7 }, 0);
+			expect(keyZero).toBe(keyUndef);
+		});
+
+		it("should differentiate keys for trialIndex > 0", async () => {
+			const key0 = cache.computeKey("p1", "gpt-4", "Hello", undefined, 0);
+			const key1 = cache.computeKey("p1", "gpt-4", "Hello", undefined, 1);
+			const key2 = cache.computeKey("p1", "gpt-4", "Hello", undefined, 2);
+
+			expect(key1).not.toBe(key0);
+			expect(key2).not.toBe(key1);
+			expect(key2).not.toBe(key0);
+
+			const resp0 = {
+				output: "trial-0",
+				latencyMs: 50,
+				tokenUsage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+			};
+			const resp1 = {
+				output: "trial-1",
+				latencyMs: 50,
+				tokenUsage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+			};
+
+			await cache.set("p1", "gpt-4", "Hello", undefined, resp0, 0);
+			await cache.set("p1", "gpt-4", "Hello", undefined, resp1, 1);
+
+			expect((await cache.get("p1", "gpt-4", "Hello", undefined, 0))?.output).toBe("trial-0");
+			expect((await cache.get("p1", "gpt-4", "Hello", undefined, 1))?.output).toBe("trial-1");
+		});
 	});
 });
