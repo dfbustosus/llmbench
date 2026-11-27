@@ -1,5 +1,5 @@
 import type { ScoreResult } from "@llmbench/types";
-import { eq, inArray } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import type { LLMBenchDB } from "../client.js";
 import { BATCH_CHUNK_SIZE, DEFAULT_LIMITS } from "../constants.js";
@@ -9,17 +9,7 @@ export class ScoreRepository {
 	constructor(private db: LLMBenchDB) {}
 
 	async create(resultId: string, scoreResult: ScoreResult): Promise<ScoreResult & { id: string }> {
-		const record = {
-			id: nanoid(),
-			resultId,
-			scorerId: scoreResult.scorerId,
-			scorerName: scoreResult.scorerName,
-			scorerType: scoreResult.scorerType,
-			value: scoreResult.value,
-			rawValue: scoreResult.rawValue ?? null,
-			reason: scoreResult.reason ?? null,
-			metadata: scoreResult.metadata ? JSON.stringify(scoreResult.metadata) : null,
-		};
+		const record = this.toScoreRecord(resultId, scoreResult);
 
 		this.db.insert(scores).values(record).run();
 
@@ -29,35 +19,18 @@ export class ScoreRepository {
 	async createMany(resultId: string, scoreResults: ScoreResult[]): Promise<void> {
 		if (scoreResults.length === 0) return;
 
-		const records = scoreResults.map((sr) => ({
-			id: nanoid(),
-			resultId,
-			scorerId: sr.scorerId,
-			scorerName: sr.scorerName,
-			scorerType: sr.scorerType,
-			value: sr.value,
-			rawValue: sr.rawValue ?? null,
-			reason: sr.reason ?? null,
-			metadata: sr.metadata ? JSON.stringify(sr.metadata) : null,
-		}));
+		const records = scoreResults.map((sr) => this.toScoreRecord(resultId, sr));
 
 		// SQLite has a ~32766 bind variable limit. With 9 columns per row,
 		// insert in chunks of 500 to stay well under the limit.
 		// Wrapped in a transaction so all chunks commit or none do.
-		const CHUNK_SIZE = BATCH_CHUNK_SIZE;
-		this.db.run(/* sql */ `BEGIN TRANSACTION`);
-		try {
-			for (let i = 0; i < records.length; i += CHUNK_SIZE) {
-				this.db
-					.insert(scores)
-					.values(records.slice(i, i + CHUNK_SIZE))
+		this.db.transaction((tx) => {
+			for (let i = 0; i < records.length; i += BATCH_CHUNK_SIZE) {
+				tx.insert(scores)
+					.values(records.slice(i, i + BATCH_CHUNK_SIZE))
 					.run();
 			}
-			this.db.run(/* sql */ `COMMIT`);
-		} catch (e) {
-			this.db.run(/* sql */ `ROLLBACK`);
-			throw e;
-		}
+		});
 	}
 
 	async findByResultId(resultId: string): Promise<ScoreResult[]> {
@@ -107,17 +80,46 @@ export class ScoreRepository {
 	}
 
 	async deleteByRunId(runId: string): Promise<number> {
-		const resultRows = this.db
-			.select({ id: evalResults.id })
-			.from(evalResults)
-			.where(eq(evalResults.runId, runId))
-			.all();
-
-		if (resultRows.length === 0) return 0;
-
-		const resultIds = resultRows.map((r) => r.id);
-		const result = this.db.delete(scores).where(inArray(scores.resultId, resultIds)).run();
+		const result = this.db
+			.delete(scores)
+			.where(sql`${scores.resultId} IN (SELECT id FROM eval_results WHERE run_id = ${runId})`)
+			.run();
 		return result.changes;
+	}
+
+	async replaceRunScores(
+		runId: string,
+		entries: Array<{ resultId: string; scores: ScoreResult[] }>,
+	): Promise<void> {
+		const records = entries.flatMap(({ resultId, scores: resultScores }) =>
+			resultScores.map((sr) => this.toScoreRecord(resultId, sr)),
+		);
+
+		this.db.transaction((tx) => {
+			tx.delete(scores)
+				.where(sql`${scores.resultId} IN (SELECT id FROM eval_results WHERE run_id = ${runId})`)
+				.run();
+
+			for (let i = 0; i < records.length; i += BATCH_CHUNK_SIZE) {
+				tx.insert(scores)
+					.values(records.slice(i, i + BATCH_CHUNK_SIZE))
+					.run();
+			}
+		});
+	}
+
+	private toScoreRecord(resultId: string, scoreResult: ScoreResult) {
+		return {
+			id: nanoid(),
+			resultId,
+			scorerId: scoreResult.scorerId,
+			scorerName: scoreResult.scorerName,
+			scorerType: scoreResult.scorerType,
+			value: scoreResult.value,
+			rawValue: scoreResult.rawValue ?? null,
+			reason: scoreResult.reason ?? null,
+			metadata: scoreResult.metadata ? JSON.stringify(scoreResult.metadata) : null,
+		};
 	}
 
 	private toScoreResult(row: typeof scores.$inferSelect): ScoreResult {
