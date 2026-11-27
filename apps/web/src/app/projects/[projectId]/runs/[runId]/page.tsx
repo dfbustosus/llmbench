@@ -16,6 +16,7 @@ import { use, useEffect, useMemo, useRef, useState } from "react";
 import { LatencyChart } from "@/components/charts/latency-chart";
 import { ScoreDistributionChart } from "@/components/charts/score-distribution-chart";
 import { useRunEvents } from "@/hooks/use-run-events";
+import { computeLatencyPercentiles } from "@/lib/latency-percentiles";
 import { trpc } from "@/trpc/client";
 
 export default function RunDetailPage({
@@ -95,6 +96,11 @@ export default function RunDetailPage({
 		const providerIds = new Set(results.map((r) => r.providerId));
 		return providerIds.size > 1;
 	}, [results]);
+
+	const latencyPercentiles = useMemo(
+		() => computeLatencyPercentiles(results.filter((r) => !r.error).map((r) => r.latencyMs)),
+		[results],
+	);
 
 	if (runQuery.isLoading) {
 		return <div className="text-center py-12 text-muted-foreground">Loading...</div>;
@@ -206,7 +212,9 @@ export default function RunDetailPage({
 				<Card>
 					<CardHeader>
 						<CardDescription>Failed</CardDescription>
-						<CardTitle className="text-2xl text-destructive">{run.failedCases}</CardTitle>
+						<CardTitle className="text-2xl text-destructive">
+							{eventState.isLive ? eventState.failedCases : run.failedCases}
+						</CardTitle>
 					</CardHeader>
 				</Card>
 				<Card>
@@ -223,6 +231,15 @@ export default function RunDetailPage({
 						<CardTitle className="text-2xl">
 							{run.avgLatencyMs != null ? `${run.avgLatencyMs.toFixed(0)}ms` : "-"}
 						</CardTitle>
+						{latencyPercentiles && (
+							<p className="text-xs font-mono text-muted-foreground">
+								{[
+									`p50 ${latencyPercentiles.p50.toFixed(0)}ms`,
+									`p95 ${latencyPercentiles.p95.toFixed(0)}ms`,
+									`p99 ${latencyPercentiles.p99.toFixed(0)}ms`,
+								].join(" · ")}
+							</p>
+						)}
 					</CardHeader>
 				</Card>
 			</div>
