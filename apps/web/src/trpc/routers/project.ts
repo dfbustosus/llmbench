@@ -11,7 +11,12 @@ export const projectRouter = router({
 	}),
 
 	create: publicProcedure
-		.input(z.object({ name: z.string(), description: z.string().optional() }))
+		.input(
+			z.object({
+				name: z.string().trim().min(1).max(200),
+				description: z.string().trim().max(2000).optional(),
+			}),
+		)
 		.mutation(async ({ input }) => {
 			return getRepos().project.create(input);
 		}),
@@ -19,9 +24,9 @@ export const projectRouter = router({
 	update: publicProcedure
 		.input(
 			z.object({
-				id: z.string(),
-				name: z.string().optional(),
-				description: z.string().optional(),
+				id: z.string().min(1),
+				name: z.string().trim().min(1).max(200).optional(),
+				description: z.string().trim().max(2000).optional(),
 			}),
 		)
 		.mutation(async ({ input }) => {
