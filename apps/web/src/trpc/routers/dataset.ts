@@ -13,9 +13,9 @@ export const datasetRouter = router({
 	create: publicProcedure
 		.input(
 			z.object({
-				projectId: z.string(),
-				name: z.string(),
-				description: z.string().optional(),
+				projectId: z.string().min(1),
+				name: z.string().trim().min(1).max(200),
+				description: z.string().trim().max(2000).optional(),
 			}),
 		)
 		.mutation(async ({ input }) => {
@@ -32,14 +32,20 @@ export const datasetRouter = router({
 	addTestCase: publicProcedure
 		.input(
 			z.object({
-				datasetId: z.string(),
-				input: z.string(),
-				expected: z.string(),
-				tags: z.array(z.string()).optional(),
+				datasetId: z.string().min(1),
+				input: z.string().min(1).max(100_000),
+				expected: z.string().max(100_000),
+				tags: z.array(z.string().trim().min(1).max(100)).max(50).optional(),
 			}),
 		)
 		.mutation(async ({ input }) => {
-			return getRepos().testCase.create(input);
+			const repos = getRepos();
+			const existing = await repos.testCase.findByDatasetId(input.datasetId);
+			const maxOrderIndex = existing.reduce((max, tc) => Math.max(max, tc.orderIndex), -1);
+			return repos.testCase.create({
+				...input,
+				orderIndex: maxOrderIndex + 1,
+			});
 		}),
 
 	delete: publicProcedure.input(z.string()).mutation(async ({ input }) => {
