@@ -36,13 +36,28 @@ export class RetryHandler {
 				}
 
 				if (attempt < this.maxRetries) {
-					const delay = Math.min(this.baseDelayMs * 2 ** attempt, this.maxDelayMs);
+					const delay = this.computeDelay(attempt, lastError);
 					await this.abortableDelay(delay, signal);
 				}
 			}
 		}
 
 		throw lastError;
+	}
+
+	private computeDelay(attempt: number, error: Error): number {
+		if (
+			error instanceof ProviderError &&
+			error.retryAfterMs !== undefined &&
+			Number.isFinite(error.retryAfterMs) &&
+			error.retryAfterMs >= 0
+		) {
+			return Math.min(error.retryAfterMs, this.maxDelayMs);
+		}
+
+		const cap = Math.min(this.baseDelayMs * 2 ** attempt, this.maxDelayMs);
+		if (cap <= 0) return 0;
+		return cap / 2 + Math.random() * (cap / 2);
 	}
 
 	private shouldRetry(error: Error): boolean {
