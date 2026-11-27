@@ -1,5 +1,5 @@
 import type { ProviderConfig } from "@llmbench/types";
-import { CancellationError } from "@llmbench/types";
+import { CancellationError, ConfigError, ErrorCode } from "@llmbench/types";
 import { describe, expect, it } from "vitest";
 import { ConcurrencyManager } from "../engine/concurrency-manager.js";
 import { RetryHandler } from "../engine/retry-handler.js";
@@ -45,6 +45,68 @@ describe("ConcurrencyManager with signal", () => {
 		await expect(manager.run(() => Promise.resolve("nope"), controller.signal)).rejects.toThrow(
 			CancellationError,
 		);
+	});
+
+	it("should throw ConfigError for invalid maxConcurrency values", () => {
+		for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+			expect(() => new ConcurrencyManager(bad)).toThrow(ConfigError);
+			try {
+				new ConcurrencyManager(bad);
+			} catch (err) {
+				expect(err).toBeInstanceOf(ConfigError);
+				expect((err as ConfigError).code).toBe(ErrorCode.CONFIG_INVALID);
+				expect((err as ConfigError).field).toBe("concurrency");
+			}
+		}
+	});
+
+	it("should hand running slot directly to queued waiter without letting newcomers steal it", async () => {
+		const manager = new ConcurrencyManager(1);
+		const order: string[] = [];
+		let releaseFirst!: () => void;
+
+		const first = manager.run(async () => {
+			order.push("first-start");
+			await new Promise<void>((r) => {
+				releaseFirst = r;
+			});
+			order.push("first-end");
+		});
+
+		const second = manager.run(async () => {
+			order.push("second");
+		});
+
+		// Release first, then immediately enqueue third before microtasks drain
+		releaseFirst();
+		await first;
+		const third = manager.run(async () => {
+			order.push("third");
+		});
+
+		await Promise.all([second, third]);
+		expect(order).toEqual(["first-start", "first-end", "second", "third"]);
+	});
+
+	it("should handle large queues with head-index compaction without exceeding maxConcurrency", async () => {
+		const manager = new ConcurrencyManager(4);
+		let active = 0;
+		let peak = 0;
+
+		const tasks = Array.from({ length: 150 }, (_, i) =>
+			manager.run(async () => {
+				active++;
+				peak = Math.max(peak, active);
+				await Promise.resolve();
+				active--;
+				return i;
+			}),
+		);
+
+		const results = await Promise.all(tasks);
+		expect(results).toHaveLength(150);
+		expect(peak).toBeLessThanOrEqual(4);
+		expect(active).toBe(0);
 	});
 });
 
