@@ -210,4 +210,79 @@ describe("RetryHandler with typed errors", () => {
 		await expect(handler.execute(fn)).rejects.toBeInstanceOf(TimeoutError);
 		expect(fn).toHaveBeenCalledTimes(2);
 	});
+
+	it("should respect ProviderError.retryAfterMs clamped to maxDelayMs", async () => {
+		const delays: number[] = [];
+		const originalSetTimeout = globalThis.setTimeout;
+		const timeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			cb: () => void,
+			ms?: number,
+		) => {
+			delays.push(ms ?? 0);
+			return originalSetTimeout(cb, 0);
+		}) as typeof setTimeout);
+
+		try {
+			const rateLimitErr = new ProviderError(ErrorCode.PROVIDER_RATE_LIMIT, "rate limited", {
+				providerName: "GPT",
+				providerType: "openai",
+				statusCode: 429,
+				retryAfterMs: 12000,
+			});
+			const fn = vi.fn().mockRejectedValueOnce(rateLimitErr).mockResolvedValueOnce("ok");
+			const handler = new RetryHandler(2, 100, 5000);
+			await expect(handler.execute(fn)).resolves.toBe("ok");
+			expect(delays).toEqual([5000]); // Clamped from 12000 to maxDelayMs=5000
+
+			delays.length = 0;
+			const shortRetryErr = new ProviderError(ErrorCode.PROVIDER_RATE_LIMIT, "rate limited", {
+				providerName: "GPT",
+				providerType: "openai",
+				statusCode: 429,
+				retryAfterMs: 250,
+			});
+			const fn2 = vi.fn().mockRejectedValueOnce(shortRetryErr).mockResolvedValueOnce("ok");
+			await expect(handler.execute(fn2)).resolves.toBe("ok");
+			expect(delays).toEqual([250]);
+		} finally {
+			timeoutSpy.mockRestore();
+		}
+	});
+
+	it("should use equal jitter backoff and preserve zero delay when baseDelayMs is 0", async () => {
+		const delays: number[] = [];
+		const originalSetTimeout = globalThis.setTimeout;
+		const timeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			cb: () => void,
+			ms?: number,
+		) => {
+			delays.push(ms ?? 0);
+			return originalSetTimeout(cb, 0);
+		}) as typeof setTimeout);
+
+		try {
+			const fnZero = vi.fn().mockRejectedValueOnce(new Error("boom")).mockResolvedValueOnce("ok");
+			const zeroHandler = new RetryHandler(1, 0, 1000);
+			await expect(zeroHandler.execute(fnZero)).resolves.toBe("ok");
+			expect(delays).toEqual([0]);
+
+			delays.length = 0;
+			const fnJitter = vi
+				.fn()
+				.mockRejectedValueOnce(new Error("boom1"))
+				.mockRejectedValueOnce(new Error("boom2"))
+				.mockResolvedValueOnce("ok");
+			const jitterHandler = new RetryHandler(2, 100, 1000);
+			await expect(jitterHandler.execute(fnJitter)).resolves.toBe("ok");
+			expect(delays).toHaveLength(2);
+			// attempt 0: cap=100 -> [50, 100]
+			expect(delays[0]).toBeGreaterThanOrEqual(50);
+			expect(delays[0]).toBeLessThanOrEqual(100);
+			// attempt 1: cap=200 -> [100, 200]
+			expect(delays[1]).toBeGreaterThanOrEqual(100);
+			expect(delays[1]).toBeLessThanOrEqual(200);
+		} finally {
+			timeoutSpy.mockRestore();
+		}
+	});
 });
