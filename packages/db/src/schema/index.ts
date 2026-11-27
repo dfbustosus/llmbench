@@ -96,6 +96,9 @@ export const evalRuns = sqliteTable(
 	(table) => [
 		index("idx_eval_runs_project_id").on(table.projectId),
 		index("idx_eval_runs_dataset_id").on(table.datasetId),
+		index("idx_eval_runs_project_created").on(table.projectId, table.createdAt),
+		index("idx_eval_runs_created_at").on(table.createdAt),
+		index("idx_eval_runs_status").on(table.status),
 	],
 );
 
@@ -112,6 +115,7 @@ export const evalResults = sqliteTable(
 		providerId: text("provider_id")
 			.notNull()
 			.references(() => providers.id, { onDelete: "cascade" }),
+		trialIndex: integer("trial_index").notNull().default(0),
 		input: text("input").notNull(),
 		output: text("output").notNull(),
 		expected: text("expected").notNull(),
@@ -130,7 +134,12 @@ export const evalResults = sqliteTable(
 		index("idx_eval_results_run_id").on(table.runId),
 		index("idx_eval_results_run_provider").on(table.runId, table.providerId),
 		index("idx_eval_results_test_case_id").on(table.testCaseId),
-		uniqueIndex("idx_eval_results_unique").on(table.runId, table.testCaseId, table.providerId),
+		uniqueIndex("idx_eval_results_unique").on(
+			table.runId,
+			table.testCaseId,
+			table.providerId,
+			table.trialIndex,
+		),
 	],
 );
 
