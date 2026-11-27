@@ -5,6 +5,48 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-11-27
+
+### Added
+
+- **Local Evaluation Studio (`@llmbench/web`)**
+  - Provider management page and form dialog with CRUD, connection testing (`provider.testConnection`), and secret-safe config persistence
+  - Start Evaluation Run dialog, background run controller with concurrency cap (`MAX_ACTIVE_RUNS`), live SSE cancellation events, and active-run abort on delete
+  - Run latency percentile summary (`p50` / `p95` / `p99`) on run detail pages
+  - Web server test suite (`apps/web/vitest.config.ts`)
+- **Statistical Evaluation Rigor (`@llmbench/core`, `@llmbench/types`, `@llmbench/cli`)**
+  - **Multi-trial evaluation**: `trials` and `passThreshold` options across `EvalRunConfig`, `LLMBenchConfig.defaults`, SDK `evaluate()` / `evaluateQuick()`, CLI `llmbench run --trials --pass-threshold`, and Web `evalRun.start`
+  - **Unbiased `pass@k` & `pass^k` metrics**: exact Chen et al. (2021) unbiased `pass@k` and τ-bench (Yao et al. 2024) hypergeometric `pass^k` estimators (`computePassAtK`, `computePassPowerK`, `computeRunPassAtK`)
+  - **Latency & TTFT percentiles**: `computeLatencyPercentiles` (`p50`, `p95`, `p99`, `min`, `max`, `mean`, `count`) surfaced in `EvaluateSummary`, `LatencyComparison` (`p50`/`p95`), CLI run summaries/`--json`, and the web dashboard
+  - Schema V5 migration adding `eval_results.trial_index`, 4-column `idx_eval_results_unique(run_id, test_case_id, provider_id, trial_index)`, and `eval_runs` query indexes
+- **CLI & Shared Contracts**
+  - `llmbench serve --web-dir` / `LLMBENCH_WEB_DIR` option and hardened startup planning
+  - `llmbench rescore --db` flag for offline deterministic rescoring without a config file or API keys
+  - Runtime const tuples `PROVIDER_TYPES`, `SCORER_TYPES`, `INLINE_SCORER_TYPES`, and `RETRYABLE_STATUS_CODES` (`408`, `429`, `500`, `502`, `503`, `504`, `529`)
+  - `closeDB()` and centralized `sanitizeProviderConfig()` exported from `@llmbench/db`
+  - Atomic `ScoreRepository.replaceRunScores()` for transactional rescoring
+
+### Security
+
+- **Centralized provider credential sanitization**: `sanitizeProviderConfig()` enforced inside `ProviderRepository` (create, update, and read) as well as CLI, SDK, and Web tRPC responses — strips top-level and nested `extra` secrets (`apiKey`, AWS `accessKeyId`/`secretAccessKey`/`sessionToken`, `headers`, `token`, `password`, etc.) while preserving `tools` schemas
+- **Web dashboard SSRF & network hardening**: Next.js `dev`/`start` bound to `127.0.0.1` by default; `validateProviderBaseUrl()` and `assertSafeOutboundProvider()` enforce HTTPS, loopback-only default for `ollama`, full 8-hextet IPv6 & reserved IPv4 blocks, and `LLMBENCH_ALLOWED_BASE_URLS` allowlisting; all provider `fetch()` calls enforce `redirect: "error"`
+- **Prompt injection hardening in LLM scorers**: `LLMJudgeScorer`, RAG scorers, and `GoalCompletionScorer` now use `ChatMessage[]` role separation, XML data delimiters (`wrapXmlTag`), and `JUDGE_CALL_OVERRIDES` (clearing evaluated `tools`/`toolChoice`/`systemMessage`/`temperature`)
+- **Exporter & CLI hardening**: CSV formula injection neutralization in `csv-exporter.ts`, single-quote (`&#39;`) escaping + strict CSP `<meta>` tag in `html-exporter.ts`, safe `JSON.stringify` escaping in `llmbench init`, URL encoding for Google `model`, and AWS region regex validation in `BedrockProvider`
+- **API & SSE hardening**: Strict Zod bounds, `TRPCError` mapping, and stack-redacting `errorFormatter` across tRPC routers; SSE `/api/events/[runId]` validates `runId`/`cursor`, sanitizes CR/LF, terminates on completed runs, caps lifetime, and cleans up on `cancel()`
+- Added `*.pem` and `*.key` to `.gitignore` and patched `postcss` via pnpm override
+
+### Fixed
+
+- **Provider retries & streaming**: All HTTP providers (`openai-compatible`, `anthropic`, `google`, `bedrock`, `ollama`) now check `!response.ok` before parsing JSON, throw typed `ProviderError` / `TimeoutError` / `CancellationError` with `Retry-After` and `AbortSignal.any()`, and handle Anthropic SSE `event: error` frames, Google multi-part text chunks, CRLF SSE delimiters, and Bedrock frame bounds + truncated EOF errors
+- **Caching & accounting**: `CacheRepository.create()` upserts on conflict so expired TTL entries refresh; `EvaluationEngine` hashes full `provider.generationConfig` and `trialIndex` into cache keys, skips cost/latency inflation on cache hits, emits real `avgScore` on `run:completed`, handles empty datasets cleanly, and avoids duplicate inserts on scorer failure
+- **Scorers & templates**: Propagated `config.id`/`config.name` through `createScorer()` and disambiguated duplicate inline assertions (`createScorersFromAssertions`) to prevent SQLite `UNIQUE` crashes; fixed `is-valid-function-call` for provider tool-call arrays, `dataset-loader.ts` assertion allowlist sync, `parseJsonResponse` + `parseStrictBoolean` + `clampUnitScore`, `JsonSchemaScorer` validator caching, `JsonMatchScorer` array check, `ToolCallAccuracyScorer` malformed-JSON guard, Unicode `tokenizer.ts`, `BleuScorer` weight normalization, `EmbeddingSimilarityScorer` error handling, and `template-engine.ts` `Object.hasOwn` lookup
+- **Comparison & rescoring**: Fixed `RunComparator` multi-provider & multi-trial regression grouping and eliminated N+1 score queries; made `RescoringEngine` concurrent and transactional (preserving existing scores on cancellation or total failure); fixed CLI `serve` `.next/BUILD_ID` detection, dynamic CLI version reading, `eval --no-save` error handling & reference-free scorers, and Web Studio provider `update` config preservation, accurate cascade-delete warning, and live failed-case count
+
+### Changed
+
+- **Performance**: Added SQLite `synchronous = NORMAL` and `busy_timeout = 5000`, skipped redundant startup dedup scans on up-to-date DBs, parallelized per-case scoring with `Promise.all`, memoized `outputIndependent` RAG scorers (`context-precision`, `context-recall`) across providers/trials, switched `ScoreRepository.deleteByRunId()` to a SQL subquery, added `RetryHandler` equal jitter + `Retry-After`, and upgraded `ConcurrencyManager` to an O(1) slot-handoff queue
+- **Packaging & CI**: Narrowed published `"files"` allowlists, updated `@llmbench/ui` `"sideEffects": ["*.css"]`, migrated `vitest.workspace.ts` to Vitest 4 `vitest.config.ts`, updated `biome.json` schema (`2.5.0`) and `turbo.json` cache outputs, upgraded CI/release actions to Node 24 runtime, and added release tag-version verification + `pnpm audit --audit-level=high` to `release.yml`
+
 ## [1.0.4] - 2026-03-27
 
 ### Added
