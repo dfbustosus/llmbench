@@ -3,7 +3,10 @@
  */
 
 export function tokenize(text: string): string[] {
-	return text.toLowerCase().split(/\W+/).filter(Boolean);
+	return text
+		.toLowerCase()
+		.split(/[^\p{L}\p{N}]+/u)
+		.filter(Boolean);
 }
 
 export function getNgrams(tokens: string[], n: number): string[] {
