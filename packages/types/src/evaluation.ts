@@ -1,13 +1,32 @@
+import { ErrorCode, LLMBenchError } from "./errors.js";
 import type { ToolCall } from "./provider.js";
 import type { ScorerConfig } from "./scoring.js";
 
 export type EvalStatus = "pending" | "running" | "completed" | "failed" | "cancelled";
 
-export class CancellationError extends Error {
-	constructor(message = "Operation cancelled") {
-		super(message);
+export class CancellationError extends LLMBenchError {
+	constructor(message = "Operation cancelled", options?: ErrorOptions) {
+		super(ErrorCode.CANCELLED, message, options);
 		this.name = "CancellationError";
 	}
+}
+
+export interface LatencyPercentiles {
+	p50: number;
+	p95: number;
+	p99: number;
+	min: number;
+	max: number;
+	mean: number;
+	count: number;
+}
+
+export interface PassAtKMetrics {
+	trials: number;
+	passThreshold: number;
+	passAtK: Record<number, number>;
+	passPowerK: Record<number, number>;
+	meanPassRate: number;
 }
 
 export interface EvalRun {
@@ -35,6 +54,8 @@ export interface EvalRunConfig {
 	concurrency: number;
 	maxRetries: number;
 	timeoutMs: number;
+	trials?: number;
+	passThreshold?: number;
 }
 
 export interface EvalResult {
@@ -42,6 +63,7 @@ export interface EvalResult {
 	runId: string;
 	testCaseId: string;
 	providerId: string;
+	trialIndex?: number;
 	input: string;
 	output: string;
 	expected: string;
