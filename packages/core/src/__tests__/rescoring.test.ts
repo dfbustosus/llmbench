@@ -10,8 +10,8 @@ import {
 	ScoreRepository,
 	TestCaseRepository,
 } from "@llmbench/db";
-import type { EvalEvent, TestCase } from "@llmbench/types";
-import { describe, expect, it } from "vitest";
+import { CancellationError, type EvalEvent, type IScorer, type TestCase } from "@llmbench/types";
+import { describe, expect, it, vi } from "vitest";
 import { CostCalculator } from "../cost/cost-calculator.js";
 import { EvaluationEngine } from "../engine/evaluation-engine.js";
 import { RescoringEngine } from "../engine/rescoring-engine.js";
@@ -19,6 +19,7 @@ import { CustomProvider } from "../providers/custom-provider.js";
 import { ContainsScorer } from "../scorers/deterministic/contains.js";
 import { ExactMatchScorer } from "../scorers/deterministic/exact-match.js";
 import { RegexScorer } from "../scorers/deterministic/regex.js";
+import { rescore } from "../sdk/rescore.js";
 
 /** Bootstraps a completed evaluation run and returns all the handles needed for rescoring. */
 async function setupCompletedRun() {
@@ -405,5 +406,173 @@ describe("RescoringEngine", () => {
 		});
 
 		await expect(engine.execute("nonexistent-id")).rejects.toThrow('"nonexistent-id" not found');
+	});
+
+	it("should preserve existing DB scores atomically when cancelled mid-rescore", async () => {
+		const { evalRunRepo, evalResultRepo, scoreRepo, run } = await setupCompletedRun();
+		const originalScores = await scoreRepo.findByRunId(run.id);
+		const controller = new AbortController();
+
+		let calls = 0;
+		const slowScorer: IScorer = {
+			id: "slow-custom",
+			name: "Slow Custom",
+			type: "custom",
+			async score() {
+				calls++;
+				if (calls === 1) {
+					controller.abort();
+				}
+				return {
+					scorerId: "slow-custom",
+					scorerName: "Slow Custom",
+					scorerType: "custom",
+					value: 0.5,
+				};
+			},
+		};
+
+		const engine = new RescoringEngine({
+			scorers: [slowScorer],
+			evalRunRepo,
+			evalResultRepo,
+			scoreRepo,
+			concurrency: 1,
+		});
+
+		await expect(engine.execute(run.id, undefined, undefined, controller.signal)).rejects.toThrow(
+			CancellationError,
+		);
+
+		// Original Exact Match scores must remain untouched in DB
+		const afterScores = await scoreRepo.findByRunId(run.id);
+		expect(afterScores).toEqual(originalScores);
+	});
+
+	it("should preserve existing DB scores when replaceRunScores fails", async () => {
+		const { evalRunRepo, evalResultRepo, scoreRepo, run } = await setupCompletedRun();
+		const originalScores = await scoreRepo.findByRunId(run.id);
+
+		vi.spyOn(scoreRepo, "replaceRunScores").mockRejectedValueOnce(new Error("DB write failed"));
+
+		const engine = new RescoringEngine({
+			scorers: [new ContainsScorer()],
+			evalRunRepo,
+			evalResultRepo,
+			scoreRepo,
+		});
+
+		await expect(engine.execute(run.id)).rejects.toThrow("DB write failed");
+
+		const afterScores = await scoreRepo.findByRunId(run.id);
+		expect(afterScores).toEqual(originalScores);
+	});
+
+	it("should preserve existing DB scores when 100% of rescore attempts fail", async () => {
+		const { evalRunRepo, evalResultRepo, scoreRepo, run } = await setupCompletedRun();
+		const originalScores = await scoreRepo.findByRunId(run.id);
+		const replaceSpy = vi.spyOn(scoreRepo, "replaceRunScores");
+
+		const alwaysFailScorer: IScorer = {
+			id: "broken-scorer",
+			name: "Broken Scorer",
+			type: "custom",
+			async score() {
+				throw new Error("Judge provider unreachable");
+			},
+		};
+
+		const engine = new RescoringEngine({
+			scorers: [alwaysFailScorer],
+			evalRunRepo,
+			evalResultRepo,
+			scoreRepo,
+		});
+
+		await expect(engine.execute(run.id)).rejects.toThrow(
+			"Rescoring failed for all 2 result(s); existing scores preserved.",
+		);
+		expect(replaceSpy).not.toHaveBeenCalled();
+
+		const afterScores = await scoreRepo.findByRunId(run.id);
+		expect(afterScores).toEqual(originalScores);
+	});
+
+	it("should run concurrently, memoize outputIndependent scorers, and disambiguate duplicate inline assertions", async () => {
+		const { db, evalRunRepo, evalResultRepo, scoreRepo, run, testCases } =
+			await setupCompletedRun();
+
+		// Add a second trial result for tc1 so outputIndependent memoization is exercised
+		const results = await evalResultRepo.findByRunId(run.id);
+		const tc1Result = results.find((r) => r.testCaseId === testCases[0].id);
+		expect(tc1Result).toBeDefined();
+		await evalResultRepo.create({
+			runId: run.id,
+			testCaseId: testCases[0].id,
+			providerId: tc1Result?.providerId as string,
+			trialIndex: 1,
+			input: testCases[0].input,
+			output: "Paris",
+			expected: "Paris",
+			latencyMs: 40,
+			inputTokens: 5,
+			outputTokens: 2,
+			totalTokens: 7,
+		});
+
+		const independentSpy = vi.fn(async () => ({
+			scorerId: "ctx-prec",
+			scorerName: "Context Precision",
+			scorerType: "context-precision" as const,
+			value: 0.9,
+		}));
+		const independentScorer: IScorer = {
+			id: "ctx-prec",
+			name: "Context Precision",
+			type: "context-precision",
+			outputIndependent: true,
+			score: independentSpy,
+		};
+
+		// tc2 has duplicate inline assertions of the same type ("contains")
+		const testCaseMap = new Map<string, TestCase>([
+			[testCases[0].id, testCases[0]],
+			[
+				testCases[1].id,
+				{
+					...testCases[1],
+					assert: [
+						{ type: "contains", value: "4" },
+						{ type: "contains", value: "4" },
+					],
+				},
+			],
+		]);
+
+		const engine = new RescoringEngine({
+			scorers: [independentScorer],
+			evalRunRepo,
+			evalResultRepo,
+			scoreRepo,
+			concurrency: 3,
+		});
+
+		const res = await engine.execute(run.id, testCaseMap);
+		expect(res.totalResults).toBe(3);
+		expect(res.scoredResults).toBe(3);
+		expect(res.failedResults).toBe(0);
+
+		// tc1 had 2 results (trial 0 and trial 1) -> outputIndependent scorer called only ONCE!
+		expect(independentSpy).toHaveBeenCalledTimes(1);
+
+		// Also verify SDK rescore() works with concurrency & single batch dataset lookup
+		const sdkRes = await rescore({
+			runId: run.id,
+			scorers: [{ id: "exact-match", name: "Exact Match", type: "exact-match" }],
+			concurrency: 2,
+			db,
+		});
+		expect(sdkRes.results).toHaveLength(3);
+		expect(sdkRes.scorerAverages["Exact Match"]).toBe(1);
 	});
 });
