@@ -272,6 +272,61 @@ describe("IsValidFunctionCallScorer", () => {
 	it("should return 0 for whitespace only", async () => {
 		expect((await scorer.score("   ", "")).value).toBe(0);
 	});
+
+	it("should return 1 for non-empty JSON array of valid function calls", async () => {
+		const input = JSON.stringify([
+			{
+				id: "call_1",
+				type: "function",
+				function: { name: "get_weather", arguments: '{"city":"Paris"}' },
+			},
+			{ id: "call_2", type: "function", function: { name: "get_time", arguments: '{"tz":"UTC"}' } },
+		]);
+		const result = await scorer.score(input, "");
+		expect(result.value).toBe(1);
+		expect(result.metadata?.count).toBe(2);
+		expect(result.metadata?.functionNames).toEqual(["get_weather", "get_time"]);
+	});
+
+	it("should return 0 for empty JSON array", async () => {
+		expect((await scorer.score("[]", "")).value).toBe(0);
+	});
+
+	it("should return 0 for JSON array with an invalid function call entry", async () => {
+		const input = JSON.stringify([
+			{ function: { name: "get_weather", arguments: "{}" } },
+			{ function: { name: "broken", arguments: "not json" } },
+		]);
+		expect((await scorer.score(input, "")).value).toBe(0);
+	});
+
+	it("should inspect context.toolCalls when output is plain text or empty", async () => {
+		const ctx = {
+			toolCalls: [
+				{
+					id: "call_1",
+					type: "function",
+					function: { name: "search", arguments: '{"q":"llmbench"}' },
+				},
+			],
+		};
+		const plainTextResult = await scorer.score("Let me search for that.", "", undefined, ctx);
+		expect(plainTextResult.value).toBe(1);
+		expect(plainTextResult.metadata?.source).toBe("context.toolCalls");
+
+		const emptyOutputResult = await scorer.score("", "", undefined, ctx);
+		expect(emptyOutputResult.value).toBe(1);
+		expect(emptyOutputResult.metadata?.functionName).toBe("search");
+	});
+
+	it("should return 0 when context.toolCalls contains invalid function call", async () => {
+		const ctx = {
+			toolCalls: [
+				{ id: "call_1", type: "function", function: { name: "search", arguments: "{bad" } },
+			],
+		};
+		expect((await scorer.score("Checking...", "", undefined, ctx)).value).toBe(0);
+	});
 });
 
 // ── Factory integration ─────────────────────────────────────────────
