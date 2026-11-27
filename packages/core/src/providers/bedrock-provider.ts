@@ -1,6 +1,7 @@
 import type {
 	ChatMessage,
 	ProviderConfig,
+	ProviderGenerateOptions,
 	ProviderResponse,
 	TokenUsage,
 	ToolCall,
@@ -10,8 +11,7 @@ import { AwsClient } from "aws4fetch";
 import { BaseProvider } from "./base-provider.js";
 import { parseBedrockEventStream } from "./streaming/bedrock-event-stream-parser.js";
 
-/** HTTP status codes that are worth retrying */
-const RETRYABLE_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
+const AWS_REGION_PATTERN = /^[a-z]{2}(?:-[a-z]+)+-\d+$/;
 
 /**
  * AWS Bedrock provider using the Converse API.
@@ -37,6 +37,14 @@ export class BedrockProvider extends BaseProvider {
 		this.region = (config.extra?.region as string) || process.env.AWS_REGION || "us-east-1";
 		const sessionToken = (config.extra?.sessionToken as string) || process.env.AWS_SESSION_TOKEN;
 
+		if (!AWS_REGION_PATTERN.test(this.region)) {
+			throw new ProviderError(
+				ErrorCode.PROVIDER_INVALID_CONFIG,
+				`Invalid AWS region: "${this.region}". Expected format like "us-east-1".`,
+				{ providerName: this.name, providerType: this.type },
+			);
+		}
+
 		if (!accessKeyId || !secretAccessKey) {
 			throw new ProviderError(
 				ErrorCode.PROVIDER_AUTH_ERROR,
@@ -51,12 +59,78 @@ export class BedrockProvider extends BaseProvider {
 			sessionToken,
 			service: "bedrock",
 			region: this.region,
+			// Disable aws4fetch's internal 10-attempt retry loop so LLMBench's RetryHandler
+			// controls retries, Retry-After delays, and AbortSignal cancellation uniformly.
+			retries: 0,
 		});
+	}
+
+	private buildConverseBody(
+		input: string | ChatMessage[],
+		cfg: ProviderConfig,
+		overrides: ProviderGenerateOptions | undefined,
+		includeTools: boolean,
+	): Record<string, unknown> {
+		const allMessages = this.buildMessages(input, overrides);
+
+		// Bedrock Converse: system messages go in a separate top-level field
+		const systemMessages = allMessages.filter((m) => m.role === "system");
+		const conversationMessages = allMessages.filter((m) => m.role !== "system");
+
+		const body: Record<string, unknown> = {
+			messages: conversationMessages.map((m) => ({
+				role: m.role,
+				content: [{ text: m.content }],
+			})),
+		};
+
+		const systemText = systemMessages.map((m) => m.content).join("\n\n");
+		if (cfg.responseFormat?.type === "json_object") {
+			if (!this.jsonModeWarned) {
+				console.warn(
+					"[llmbench] Bedrock Converse API does not natively support JSON mode. " +
+						"Adding system prompt instruction for JSON output.",
+				);
+				this.jsonModeWarned = true;
+			}
+			body.system = [{ text: this.ensureJsonInstruction(systemText) }];
+		} else if (systemMessages.length > 0) {
+			body.system = systemMessages.map((m) => ({ text: m.content }));
+		}
+
+		const inferenceConfig: Record<string, unknown> = {};
+		if (cfg.maxTokens != null) inferenceConfig.maxTokens = cfg.maxTokens;
+		if (cfg.temperature != null) inferenceConfig.temperature = cfg.temperature;
+		if (cfg.topP != null) inferenceConfig.topP = cfg.topP;
+		if (cfg.stopSequences != null) inferenceConfig.stopSequences = cfg.stopSequences;
+
+		if (Object.keys(inferenceConfig).length > 0) {
+			body.inferenceConfig = inferenceConfig;
+		}
+		if (includeTools && cfg.tools?.length && cfg.toolChoice !== "none") {
+			const toolConfig: Record<string, unknown> = {
+				tools: cfg.tools.map((t) => ({
+					toolSpec: {
+						name: t.function.name,
+						description: t.function.description,
+						inputSchema: { json: t.function.parameters ?? { type: "object" } },
+					},
+				})),
+			};
+			if (cfg.toolChoice != null) {
+				if (cfg.toolChoice === "auto") toolConfig.toolChoice = { auto: {} };
+				else if (cfg.toolChoice === "required") toolConfig.toolChoice = { any: {} };
+				else toolConfig.toolChoice = { tool: { name: cfg.toolChoice.function.name } };
+			}
+			body.toolConfig = toolConfig;
+		}
+
+		return body;
 	}
 
 	async generate(
 		input: string | ChatMessage[],
-		overrides?: Partial<ProviderConfig>,
+		overrides?: ProviderGenerateOptions,
 	): Promise<ProviderResponse> {
 		const cfg = this.mergeConfig(overrides);
 
@@ -67,99 +141,24 @@ export class BedrockProvider extends BaseProvider {
 		const startTime = Date.now();
 
 		try {
-			const allMessages = this.buildMessages(input, overrides);
-
-			// Bedrock Converse: system messages go in a separate top-level field
-			const systemMessages = allMessages.filter((m) => m.role === "system");
-			const conversationMessages = allMessages.filter((m) => m.role !== "system");
-
-			const body: Record<string, unknown> = {
-				messages: conversationMessages.map((m) => ({
-					role: m.role,
-					content: [{ text: m.content }],
-				})),
-			};
-
-			if (systemMessages.length > 0) {
-				body.system = systemMessages.map((m) => ({ text: m.content }));
-			}
-
-			if (cfg.responseFormat?.type === "json_object") {
-				if (!this.jsonModeWarned) {
-					console.warn(
-						"[llmbench] Bedrock Converse API does not natively support JSON mode. " +
-							"Adding system prompt instruction for JSON output.",
-					);
-					this.jsonModeWarned = true;
-				}
-				const jsonInstruction = {
-					text: "You must respond with valid JSON only. No markdown, no explanation, just valid JSON.",
-				};
-				if (body.system) {
-					(body.system as Array<{ text: string }>).push(jsonInstruction);
-				} else {
-					body.system = [jsonInstruction];
-				}
-			}
-
-			const inferenceConfig: Record<string, unknown> = {};
-			if (cfg.maxTokens != null) inferenceConfig.maxTokens = cfg.maxTokens;
-			if (cfg.temperature != null) inferenceConfig.temperature = cfg.temperature;
-			if (cfg.topP != null) inferenceConfig.topP = cfg.topP;
-			if (cfg.stopSequences != null) inferenceConfig.stopSequences = cfg.stopSequences;
-
-			if (Object.keys(inferenceConfig).length > 0) {
-				body.inferenceConfig = inferenceConfig;
-			}
-			if (cfg.tools?.length && cfg.toolChoice !== "none") {
-				const toolConfig: Record<string, unknown> = {
-					tools: cfg.tools.map((t) => ({
-						toolSpec: {
-							name: t.function.name,
-							description: t.function.description,
-							inputSchema: { json: t.function.parameters ?? { type: "object" } },
-						},
-					})),
-				};
-				if (cfg.toolChoice != null) {
-					if (cfg.toolChoice === "auto") toolConfig.toolChoice = { auto: {} };
-					else if (cfg.toolChoice === "required") toolConfig.toolChoice = { any: {} };
-					else toolConfig.toolChoice = { tool: { name: cfg.toolChoice.function.name } };
-				}
-				body.toolConfig = toolConfig;
-			}
-
+			const body = this.buildConverseBody(input, cfg, overrides, true);
 			const url = `https://bedrock-runtime.${this.region}.amazonaws.com/model/${encodeURIComponent(cfg.model)}/converse`;
 
 			const response = await this.awsClient.fetch(url, {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify(body),
-				signal: this.createTimeoutSignal(cfg.timeoutMs),
+				signal: this.buildRequestSignal(cfg.timeoutMs, overrides?.signal),
+				redirect: "error",
 			});
+
+			if (!response.ok) {
+				const errorMsg = await this.parseErrorBody(response);
+				throw this.createHttpProviderError(response, errorMsg);
+			}
 
 			const data = (await response.json()) as Record<string, unknown>;
 			const latencyMs = Date.now() - startTime;
-
-			if (!response.ok) {
-				const errorMsg =
-					(data.message as string) || JSON.stringify(data) || `HTTP ${response.status}`;
-
-				if (RETRYABLE_STATUS_CODES.has(response.status)) {
-					throw new ProviderError(
-						response.status === 429 ? ErrorCode.PROVIDER_RATE_LIMIT : ErrorCode.PROVIDER_API_ERROR,
-						`Bedrock API error (${response.status}): ${errorMsg}`,
-						{ providerName: this.name, providerType: this.type, statusCode: response.status },
-					);
-				}
-
-				return {
-					output: "",
-					latencyMs,
-					tokenUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
-					error: `Bedrock API error (${response.status}): ${errorMsg}`,
-				};
-			}
 
 			// Converse response: output.message.content[0].text or toolUse
 			const outputMsg = data.output as Record<string, unknown> | undefined;
@@ -208,10 +207,8 @@ export class BedrockProvider extends BaseProvider {
 				toolCalls,
 			};
 		} catch (error) {
+			this.rethrowOperationalError(error, cfg.timeoutMs, overrides?.signal);
 			const latencyMs = Date.now() - startTime;
-			if (error instanceof ProviderError) {
-				throw error;
-			}
 			return {
 				output: "",
 				latencyMs,
@@ -224,7 +221,7 @@ export class BedrockProvider extends BaseProvider {
 	private async generateStreaming(
 		input: string | ChatMessage[],
 		cfg: ProviderConfig,
-		overrides?: Partial<ProviderConfig>,
+		overrides?: ProviderGenerateOptions,
 	): Promise<ProviderResponse> {
 		const startTime = Date.now();
 		let timeToFirstTokenMs: number | undefined;
@@ -232,75 +229,20 @@ export class BedrockProvider extends BaseProvider {
 		let tokenUsage: TokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
 
 		try {
-			const allMessages = this.buildMessages(input, overrides);
-			const systemMessages = allMessages.filter((m) => m.role === "system");
-			const conversationMessages = allMessages.filter((m) => m.role !== "system");
-
-			const body: Record<string, unknown> = {
-				messages: conversationMessages.map((m) => ({
-					role: m.role,
-					content: [{ text: m.content }],
-				})),
-			};
-
-			if (systemMessages.length > 0) {
-				body.system = systemMessages.map((m) => ({ text: m.content }));
-			}
-
-			if (cfg.responseFormat?.type === "json_object") {
-				if (!this.jsonModeWarned) {
-					console.warn(
-						"[llmbench] Bedrock Converse API does not natively support JSON mode. " +
-							"Adding system prompt instruction for JSON output.",
-					);
-					this.jsonModeWarned = true;
-				}
-				const jsonInstruction = {
-					text: "You must respond with valid JSON only. No markdown, no explanation, just valid JSON.",
-				};
-				if (body.system) {
-					(body.system as Array<{ text: string }>).push(jsonInstruction);
-				} else {
-					body.system = [jsonInstruction];
-				}
-			}
-
-			const inferenceConfig: Record<string, unknown> = {};
-			if (cfg.maxTokens != null) inferenceConfig.maxTokens = cfg.maxTokens;
-			if (cfg.temperature != null) inferenceConfig.temperature = cfg.temperature;
-			if (cfg.topP != null) inferenceConfig.topP = cfg.topP;
-			if (cfg.stopSequences != null) inferenceConfig.stopSequences = cfg.stopSequences;
-			if (Object.keys(inferenceConfig).length > 0) {
-				body.inferenceConfig = inferenceConfig;
-			}
-
+			const body = this.buildConverseBody(input, cfg, overrides, false);
 			const url = `https://bedrock-runtime.${this.region}.amazonaws.com/model/${encodeURIComponent(cfg.model)}/converse-stream`;
 
 			const response = await this.awsClient.fetch(url, {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
 				body: JSON.stringify(body),
-				signal: this.createTimeoutSignal(cfg.timeoutMs),
+				signal: this.buildRequestSignal(cfg.timeoutMs, overrides?.signal),
+				redirect: "error",
 			});
 
 			if (!response.ok) {
-				const data = (await response.json()) as Record<string, unknown>;
-				const errorMsg =
-					(data.message as string) || JSON.stringify(data) || `HTTP ${response.status}`;
-
-				if (RETRYABLE_STATUS_CODES.has(response.status)) {
-					throw new ProviderError(
-						response.status === 429 ? ErrorCode.PROVIDER_RATE_LIMIT : ErrorCode.PROVIDER_API_ERROR,
-						`Bedrock API error (${response.status}): ${errorMsg}`,
-						{ providerName: this.name, providerType: this.type, statusCode: response.status },
-					);
-				}
-				return {
-					output: "",
-					latencyMs: Date.now() - startTime,
-					tokenUsage,
-					error: `Bedrock API error (${response.status}): ${errorMsg}`,
-				};
+				const errorMsg = await this.parseErrorBody(response);
+				throw this.createHttpProviderError(response, errorMsg);
 			}
 
 			if (!response.body) {
@@ -342,10 +284,8 @@ export class BedrockProvider extends BaseProvider {
 				tokenUsage,
 			};
 		} catch (error) {
+			this.rethrowOperationalError(error, cfg.timeoutMs, overrides?.signal);
 			const latencyMs = Date.now() - startTime;
-			if (error instanceof ProviderError) {
-				throw error;
-			}
 			return {
 				output: chunks.join(""),
 				latencyMs,
