@@ -144,10 +144,19 @@ describe("chooseServeScript", () => {
 		expect(chooseServeScript(webDir)).toBe("dev");
 	});
 
-	it("uses production mode when a Next build exists", () => {
+	it("uses development mode when .next exists without BUILD_ID", () => {
 		const root = createTempDir();
 		const webDir = createWebPackage(root);
 		mkdirSync(join(webDir, ".next"));
+
+		expect(chooseServeScript(webDir)).toBe("dev");
+	});
+
+	it("uses production mode when .next/BUILD_ID exists", () => {
+		const root = createTempDir();
+		const webDir = createWebPackage(root);
+		mkdirSync(join(webDir, ".next"));
+		writeFileSync(join(webDir, ".next", "BUILD_ID"), "prod-build-id");
 
 		expect(chooseServeScript(webDir)).toBe("start");
 	});
