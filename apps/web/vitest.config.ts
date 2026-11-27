@@ -8,6 +8,7 @@ export default defineConfig({
 		},
 	},
 	test: {
+		name: "web",
 		environment: "node",
 		globals: true,
 		exclude: [".next/**", "node_modules/**"],
