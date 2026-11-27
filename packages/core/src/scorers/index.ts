@@ -30,6 +30,13 @@ export { computeScorerAverages } from "./averages.js";
 export * from "./composite/index.js";
 export * from "./deterministic/index.js";
 export * from "./llm-judge/index.js";
+export {
+	clampUnitScore,
+	JUDGE_CALL_OVERRIDES,
+	parseJsonResponse,
+	parseStrictBoolean,
+	wrapXmlTag,
+} from "./llm-utils.js";
 export * from "./rag/index.js";
 export * from "./semantic/index.js";
 
@@ -42,7 +49,32 @@ export interface CreateScorerOptions {
 	embedFn?: EmbedFn;
 }
 
-export function createScorer(config: ScorerConfig, options?: CreateScorerOptions): IScorer {
+/**
+ * Lightweight OCP adapter that propagates configured `id` and `name` onto both
+ * the scorer object and every returned `ScoreResult` so multiple scorers of the
+ * same type never collide on SQLite's `UNIQUE(result_id, scorer_id)`.
+ */
+function withScorerIdentity(scorer: IScorer, id: string, name: string): IScorer {
+	if (scorer.id === id && scorer.name === name) {
+		return scorer;
+	}
+	return {
+		id,
+		name,
+		type: scorer.type,
+		outputIndependent: scorer.outputIndependent,
+		async score(output, expected, input, context) {
+			const result = await scorer.score(output, expected, input, context);
+			return {
+				...result,
+				scorerId: id,
+				scorerName: name,
+			};
+		},
+	};
+}
+
+function buildScorer(config: ScorerConfig, options?: CreateScorerOptions): IScorer {
 	const opts = config.options ?? {};
 
 	switch (config.type) {
@@ -181,4 +213,11 @@ export function createScorer(config: ScorerConfig, options?: CreateScorerOptions
 				config.type,
 			);
 	}
+}
+
+export function createScorer(config: ScorerConfig, options?: CreateScorerOptions): IScorer {
+	const scorer = buildScorer(config, options);
+	const targetId = config.id || scorer.id;
+	const targetName = config.name || scorer.name;
+	return withScorerIdentity(scorer, targetId, targetName);
 }
