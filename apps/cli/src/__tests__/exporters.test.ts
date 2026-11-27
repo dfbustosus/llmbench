@@ -224,6 +224,26 @@ describe("escapeCsvField", () => {
 
 	it("should convert numbers to strings", () => {
 		expect(escapeCsvField(42)).toBe("42");
+		expect(escapeCsvField(-0.25)).toBe("-0.25");
+	});
+
+	it("should neutralize CSV formula injection prefixes", () => {
+		expect(escapeCsvField("=SUM(A1)")).toBe('"\'=SUM(A1)"');
+		expect(escapeCsvField("+cmd")).toBe('"\'+cmd"');
+		expect(escapeCsvField("-cmd")).toBe('"\'-cmd"');
+		expect(escapeCsvField("@SUM(1+1)")).toBe('"\'@SUM(1+1)"');
+		expect(escapeCsvField("\t=1")).toBe('"\'\t=1"');
+		expect(escapeCsvField("\r=1")).toBe('"\'\r=1"');
+		expect(escapeCsvField("  =1+1")).toBe('"\'  =1+1"');
+		expect(escapeCsvField('=HYPERLINK("http://evil.com","click")')).toBe(
+			'"\'=HYPERLINK(""http://evil.com"",""click"")"',
+		);
+	});
+
+	it("should preserve plain numeric and percentage delta strings", () => {
+		expect(escapeCsvField("-0.2500")).toBe("-0.2500");
+		expect(escapeCsvField("+12.5%")).toBe("+12.5%");
+		expect(escapeCsvField("-50")).toBe("-50");
 	});
 });
 
@@ -376,6 +396,10 @@ describe("htmlEscape", () => {
 	it("should escape double quotes", () => {
 		expect(htmlEscape('say "hi"')).toBe("say &quot;hi&quot;");
 	});
+
+	it("should escape single quotes", () => {
+		expect(htmlEscape("it's")).toBe("it&#39;s");
+	});
 });
 
 describe("scoreClass", () => {
@@ -407,6 +431,13 @@ describe("exportRunToHtml", () => {
 		expect(html).toContain("<style>");
 		expect(html).not.toContain('rel="stylesheet"');
 		expect(html).not.toContain("href=");
+	});
+
+	it("should include a restrictive Content-Security-Policy meta tag", () => {
+		const html = exportRunToHtml(mockRunData);
+		expect(html).toContain(
+			`<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">`,
+		);
 	});
 
 	it("should include summary stats", () => {
@@ -450,6 +481,28 @@ describe("exportCompareToHtml", () => {
 		const html = exportCompareToHtml(mockCompareData);
 		expect(html).toContain("Regressions");
 		expect(html).toContain("severity-high");
+	});
+
+	it("should escape severity in both class attribute and cell text", () => {
+		const maliciousCompare: CompareExportData = {
+			result: {
+				...mockComparisonResult,
+				regressions: [
+					{
+						testCaseId: "tc-xss",
+						scorerName: "Contains",
+						scoreA: 0.9,
+						scoreB: 0.1,
+						delta: -0.8,
+						severity:
+							'high"><script>alert(1)</script>' as ComparisonResult["regressions"][number]["severity"],
+					},
+				],
+			},
+		};
+		const html = exportCompareToHtml(maliciousCompare);
+		expect(html).not.toContain("<script>alert(1)</script>");
+		expect(html).toContain('class="severity-high&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;"');
 	});
 });
 
