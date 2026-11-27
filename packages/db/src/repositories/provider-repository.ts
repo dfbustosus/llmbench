@@ -2,6 +2,7 @@ import type { ProviderConfig, ProviderType } from "@llmbench/types";
 import { and, eq } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import type { LLMBenchDB } from "../client.js";
+import { sanitizeProviderConfig } from "../sanitize.js";
 import { providers } from "../schema/index.js";
 
 export interface ProviderRecord {
@@ -26,13 +27,14 @@ export class ProviderRepository {
 		config?: Partial<ProviderConfig>;
 	}): Promise<ProviderRecord> {
 		const now = new Date().toISOString();
+		const sanitizedConfig = sanitizeProviderConfig(data.config);
 		const record = {
 			id: nanoid(),
 			projectId: data.projectId,
 			type: data.type,
 			name: data.name,
 			model: data.model,
-			config: data.config ? JSON.stringify(data.config) : null,
+			config: sanitizedConfig ? JSON.stringify(sanitizedConfig) : null,
 			createdAt: now,
 			updatedAt: now,
 		};
@@ -45,7 +47,7 @@ export class ProviderRepository {
 			type: record.type as ProviderType,
 			name: record.name,
 			model: record.model,
-			config: data.config,
+			config: sanitizedConfig,
 			createdAt: record.createdAt,
 			updatedAt: record.updatedAt,
 		};
@@ -81,7 +83,10 @@ export class ProviderRepository {
 		if (data.type !== undefined) updates.type = data.type;
 		if (data.name !== undefined) updates.name = data.name;
 		if (data.model !== undefined) updates.model = data.model;
-		if (data.config !== undefined) updates.config = JSON.stringify(data.config);
+		if (data.config !== undefined) {
+			const sanitizedConfig = sanitizeProviderConfig(data.config);
+			updates.config = sanitizedConfig ? JSON.stringify(sanitizedConfig) : null;
+		}
 		this.db.update(providers).set(updates).where(eq(providers.id, id)).run();
 		return this.findById(id);
 	}
@@ -98,7 +103,7 @@ export class ProviderRepository {
 			type: row.type as ProviderType,
 			name: row.name,
 			model: row.model,
-			config: row.config ? JSON.parse(row.config) : undefined,
+			config: row.config ? sanitizeProviderConfig(JSON.parse(row.config)) : undefined,
 			createdAt: row.createdAt,
 			updatedAt: row.updatedAt,
 		};
