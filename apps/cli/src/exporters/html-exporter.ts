@@ -6,7 +6,8 @@ export function htmlEscape(str: string): string {
 		.replace(/&/g, "&amp;")
 		.replace(/</g, "&lt;")
 		.replace(/>/g, "&gt;")
-		.replace(/"/g, "&quot;");
+		.replace(/"/g, "&quot;")
+		.replace(/'/g, "&#39;");
 }
 
 export function scoreClass(value: number): string {
@@ -73,6 +74,7 @@ export function htmlDocument(title: string, bodyContent: string): string {
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">
 <title>${htmlEscape(title)}</title>
 <style>${CSS_STYLES}</style>
 </head>
@@ -87,25 +89,28 @@ ${bodyContent}
 
 export function exportRunToHtml(data: RunExportData): string {
 	const { run, scorerAverages, results, scores } = data;
+	const parts: string[] = [];
 
 	// Summary stats
-	let body = `<div class="stats">
+	parts.push(`<div class="stats">
 <div class="stat"><div class="stat-label">Status</div><div class="stat-value">${htmlEscape(run.status)}</div></div>
 <div class="stat"><div class="stat-label">Total Cases</div><div class="stat-value">${run.totalCases}</div></div>
 <div class="stat"><div class="stat-label">Completed</div><div class="stat-value">${run.completedCases}</div></div>
 <div class="stat"><div class="stat-label">Failed</div><div class="stat-value">${run.failedCases}</div></div>
 ${run.totalCost != null ? `<div class="stat"><div class="stat-label">Total Cost</div><div class="stat-value">$${run.totalCost.toFixed(4)}</div></div>` : ""}
 ${run.avgLatencyMs != null ? `<div class="stat"><div class="stat-label">Avg Latency</div><div class="stat-value">${run.avgLatencyMs.toFixed(0)}ms</div></div>` : ""}
-</div>`;
+</div>`);
 
 	// Scorer averages
 	const avgEntries = Object.entries(scorerAverages);
 	if (avgEntries.length > 0) {
-		body += `<h2>Scorer Averages</h2>\n<div class="badges">`;
+		parts.push(`<h2>Scorer Averages</h2>\n<div class="badges">`);
 		for (const [name, avg] of avgEntries) {
-			body += `<span class="badge ${scoreClass(avg)}">${htmlEscape(name)}: ${avg.toFixed(3)}</span>`;
+			parts.push(
+				`<span class="badge ${scoreClass(avg)}">${htmlEscape(name)}: ${avg.toFixed(3)}</span>`,
+			);
 		}
-		body += `</div>`;
+		parts.push(`</div>`);
 	}
 
 	// Collect scorer names
@@ -118,97 +123,104 @@ ${run.avgLatencyMs != null ? `<div class="stat"><div class="stat-label">Avg Late
 	const scorerCols = [...scorerNames];
 
 	// Results table
-	body += `<h2>Results</h2>\n<div class="card"><table>
+	parts.push(`<h2>Results</h2>\n<div class="card"><table>
 <thead><tr>
-<th>#</th><th>Input</th><th>Expected</th><th>Output</th><th>Error</th><th>Latency</th><th>Cost</th>`;
+<th>#</th><th>Input</th><th>Expected</th><th>Output</th><th>Error</th><th>Latency</th><th>Cost</th>`);
 	for (const name of scorerCols) {
-		body += `<th>${htmlEscape(name)}</th>`;
+		parts.push(`<th>${htmlEscape(name)}</th>`);
 	}
-	body += `</tr></thead>\n<tbody>`;
+	parts.push(`</tr></thead>\n<tbody>`);
 
 	results.forEach((result, i) => {
 		const resultScores = scores.get(result.id) ?? [];
-		body += `<tr>
+		const scoreMap = new Map(resultScores.map((sc) => [sc.scorerName, sc]));
+		parts.push(`<tr>
 <td>${i + 1}</td>
 <td>${htmlEscape(result.input)}</td>
 <td>${htmlEscape(result.expected)}</td>
 <td>${result.error ? "" : htmlEscape(result.output)}</td>
 <td>${result.error ? `<span class="error">${htmlEscape(result.error)}</span>` : ""}</td>
 <td>${result.latencyMs.toFixed(0)}ms</td>
-<td>${result.cost != null ? `$${result.cost.toFixed(4)}` : "-"}</td>`;
+<td>${result.cost != null ? `$${result.cost.toFixed(4)}` : "-"}</td>`);
 		for (const name of scorerCols) {
-			const s = resultScores.find((sc) => sc.scorerName === name);
+			const s = scoreMap.get(name);
 			if (s) {
-				body += `<td class="${scoreClass(s.value)}">${s.value.toFixed(3)}</td>`;
+				parts.push(`<td class="${scoreClass(s.value)}">${s.value.toFixed(3)}</td>`);
 			} else {
-				body += `<td>-</td>`;
+				parts.push(`<td>-</td>`);
 			}
 		}
-		body += `</tr>`;
+		parts.push(`</tr>`);
 	});
 
-	body += `</tbody></table></div>`;
+	parts.push(`</tbody></table></div>`);
 
-	return htmlDocument("Evaluation Run Report", body);
+	return htmlDocument("Evaluation Run Report", parts.join(""));
 }
 
 export function exportCompareToHtml(data: { result: ComparisonResult }): string {
 	const { result } = data;
+	const parts: string[] = [];
 
-	let body = `<p>Run A: <strong>${htmlEscape(result.runIdA)}</strong> vs Run B: <strong>${htmlEscape(result.runIdB)}</strong></p>`;
+	parts.push(
+		`<p>Run A: <strong>${htmlEscape(result.runIdA)}</strong> vs Run B: <strong>${htmlEscape(result.runIdB)}</strong></p>`,
+	);
 
 	// Score comparisons table
-	body += `<h2>Score Comparisons</h2>\n<div class="card"><table>
+	parts.push(`<h2>Score Comparisons</h2>\n<div class="card"><table>
 <thead><tr><th>Scorer</th><th>Run A</th><th>Run B</th><th>Delta</th><th>Change</th></tr></thead>
-<tbody>`;
+<tbody>`);
 	for (const sc of result.scorerComparisons) {
 		const cls = sc.delta > 0 ? "delta-pos" : sc.delta < 0 ? "delta-neg" : "";
-		body += `<tr>
+		parts.push(`<tr>
 <td>${htmlEscape(sc.scorerName)}</td>
 <td>${sc.avgScoreA.toFixed(3)}</td>
 <td>${sc.avgScoreB.toFixed(3)}</td>
 <td class="${cls}">${sc.delta.toFixed(3)}</td>
 <td class="${cls}">${sc.percentChange > 0 ? "+" : ""}${sc.percentChange.toFixed(1)}%</td>
-</tr>`;
+</tr>`);
 	}
-	body += `</tbody></table></div>`;
+	parts.push(`</tbody></table></div>`);
 
 	// Cost & Latency stats
-	body += `<div class="stats">
+	parts.push(`<div class="stats">
 <div class="stat"><div class="stat-label">Cost Run A</div><div class="stat-value">$${result.costComparison.totalCostA.toFixed(4)}</div></div>
 <div class="stat"><div class="stat-label">Cost Run B</div><div class="stat-value">$${result.costComparison.totalCostB.toFixed(4)}</div></div>
 <div class="stat"><div class="stat-label">Cost Delta</div><div class="stat-value">$${result.costComparison.delta.toFixed(4)}</div></div>
 <div class="stat"><div class="stat-label">Latency Run A</div><div class="stat-value">${result.latencyComparison.avgLatencyA.toFixed(0)}ms</div></div>
 <div class="stat"><div class="stat-label">Latency Run B</div><div class="stat-value">${result.latencyComparison.avgLatencyB.toFixed(0)}ms</div></div>
 <div class="stat"><div class="stat-label">Latency Delta</div><div class="stat-value">${result.latencyComparison.delta.toFixed(0)}ms</div></div>
-</div>`;
+</div>`);
 
 	// Regressions
 	if (result.regressions.length > 0) {
-		body += `<h2>Regressions (${result.regressions.length})</h2>\n<div class="card"><table>
+		parts.push(`<h2>Regressions (${result.regressions.length})</h2>\n<div class="card"><table>
 <thead><tr><th>Test Case</th><th>Scorer</th><th>Score A</th><th>Score B</th><th>Delta</th><th>Severity</th></tr></thead>
-<tbody>`;
+<tbody>`);
 		for (const reg of result.regressions) {
-			body += `<tr>
+			const escapedSeverity = htmlEscape(reg.severity);
+			parts.push(`<tr>
 <td>${htmlEscape(reg.testCaseId)}</td>
 <td>${htmlEscape(reg.scorerName)}</td>
 <td>${reg.scoreA.toFixed(3)}</td>
 <td>${reg.scoreB.toFixed(3)}</td>
 <td class="delta-neg">${reg.delta.toFixed(3)}</td>
-<td class="severity-${reg.severity}">${reg.severity}</td>
-</tr>`;
+<td class="severity-${escapedSeverity}">${escapedSeverity}</td>
+</tr>`);
 		}
-		body += `</tbody></table></div>`;
+		parts.push(`</tbody></table></div>`);
 	}
 
-	return htmlDocument("Comparison Report", body);
+	return htmlDocument("Comparison Report", parts.join(""));
 }
 
 export function exportEvalToHtml(data: EvalExportData): string {
-	let body = `<h2>Prompt</h2>\n<pre>${htmlEscape(data.prompt)}</pre>`;
+	const parts: string[] = [];
+
+	parts.push(`<h2>Prompt</h2>\n<pre>${htmlEscape(data.prompt)}</pre>`);
 
 	if (data.expected !== undefined) {
-		body += `<h2>Expected</h2>\n<pre>${htmlEscape(data.expected)}</pre>`;
+		parts.push(`<h2>Expected</h2>\n<pre>${htmlEscape(data.expected)}</pre>`);
 	}
 
 	// Collect scorer names
@@ -221,33 +233,34 @@ export function exportEvalToHtml(data: EvalExportData): string {
 	const scorerCols = [...scorerNames];
 
 	// Results table
-	body += `<h2>Results</h2>\n<div class="card"><table>
-<thead><tr><th>Provider</th><th>Model</th><th>Output</th><th>Error</th><th>Latency</th><th>Cost</th>`;
+	parts.push(`<h2>Results</h2>\n<div class="card"><table>
+<thead><tr><th>Provider</th><th>Model</th><th>Output</th><th>Error</th><th>Latency</th><th>Cost</th>`);
 	for (const name of scorerCols) {
-		body += `<th>${htmlEscape(name)}</th>`;
+		parts.push(`<th>${htmlEscape(name)}</th>`);
 	}
-	body += `</tr></thead>\n<tbody>`;
+	parts.push(`</tr></thead>\n<tbody>`);
 
 	for (const r of data.results) {
-		body += `<tr>
+		const scoreMap = new Map(r.scores.map((sc) => [sc.scorer, sc]));
+		parts.push(`<tr>
 <td>${htmlEscape(r.provider)}</td>
 <td>${htmlEscape(r.model)}</td>
 <td>${r.error ? "" : htmlEscape(r.output)}</td>
 <td>${r.error ? `<span class="error">${htmlEscape(r.error)}</span>` : ""}</td>
 <td>${r.latencyMs.toFixed(0)}ms</td>
-<td>${r.cost != null ? `$${r.cost.toFixed(6)}` : "-"}</td>`;
+<td>${r.cost != null ? `$${r.cost.toFixed(6)}` : "-"}</td>`);
 		for (const name of scorerCols) {
-			const s = r.scores.find((sc) => sc.scorer === name);
+			const s = scoreMap.get(name);
 			if (s) {
-				body += `<td class="${scoreClass(s.value)}">${s.value.toFixed(3)}</td>`;
+				parts.push(`<td class="${scoreClass(s.value)}">${s.value.toFixed(3)}</td>`);
 			} else {
-				body += `<td>-</td>`;
+				parts.push(`<td>-</td>`);
 			}
 		}
-		body += `</tr>`;
+		parts.push(`</tr>`);
 	}
 
-	body += `</tbody></table></div>`;
+	parts.push(`</tbody></table></div>`);
 
-	return htmlDocument("Quick Eval Report", body);
+	return htmlDocument("Quick Eval Report", parts.join(""));
 }
