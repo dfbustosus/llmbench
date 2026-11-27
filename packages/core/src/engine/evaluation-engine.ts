@@ -21,7 +21,7 @@ import type { CacheManager } from "./cache-manager.js";
 import { ConcurrencyManager } from "./concurrency-manager.js";
 import { EventBus } from "./event-bus.js";
 import { RetryHandler } from "./retry-handler.js";
-import { createScorerFromAssertion } from "./scorer-utils.js";
+import { createScorersFromAssertions } from "./scorer-utils.js";
 import { interpolate, interpolateMessages } from "./template-engine.js";
 
 export interface EngineOptions {
@@ -33,6 +33,38 @@ export interface EngineOptions {
 	costRecordRepo: CostRecordRepository;
 	costCalculator: CostCalculator;
 	cacheManager?: CacheManager;
+}
+
+interface CaseScorerEntry {
+	scorer: IScorer;
+	expected: string;
+}
+
+type PreparedCaseScorers = { ok: true; items: CaseScorerEntry[] } | { ok: false; error: unknown };
+
+interface RunCounters {
+	completedCases: number;
+	failedCases: number;
+	totalCost: number;
+	totalTokens: number;
+	uncachedCompleted: number;
+	uncachedLatencySum: number;
+	scoreSum: number;
+	scoreCount: number;
+}
+
+interface ExecuteCaseParams {
+	run: EvalRun;
+	testCase: TestCase;
+	providerId: string;
+	provider: IProvider;
+	trialIndex: number;
+	totalCount: number;
+	preparedScorers: PreparedCaseScorers;
+	retry: RetryHandler;
+	counters: RunCounters;
+	outputIndependentCache: Map<string, Promise<ScoreResult>>;
+	signal?: AbortSignal;
 }
 
 export class EvaluationEngine {
@@ -70,7 +102,12 @@ export class EvaluationEngine {
 		const config = run.config;
 		const concurrency = new ConcurrencyManager(config.concurrency);
 		const retry = new RetryHandler(config.maxRetries);
-		const totalCount = testCases.length * config.providerIds.length;
+		const rawTrials = config.trials;
+		const trials =
+			rawTrials !== undefined && Number.isFinite(rawTrials)
+				? Math.max(1, Math.floor(rawTrials))
+				: 1;
+		const totalCount = testCases.length * config.providerIds.length * trials;
 
 		await this.evalRunRepo.updateStatus(run.id, "running");
 
@@ -81,278 +118,67 @@ export class EvaluationEngine {
 			timestamp: new Date().toISOString(),
 		});
 
-		// Use atomic counters to avoid stale closure issues with concurrency
-		let completedCases = 0;
-		let failedCases = 0;
-		let totalCost = 0;
-		let totalTokens = 0;
-		let totalLatency = 0;
+		const counters: RunCounters = {
+			completedCases: 0,
+			failedCases: 0,
+			totalCost: 0,
+			totalTokens: 0,
+			uncachedCompleted: 0,
+			uncachedLatencySum: 0,
+			scoreSum: 0,
+			scoreCount: 0,
+		};
 
+		const outputIndependentCache = new Map<string, Promise<ScoreResult>>();
 		const tasks: Promise<void>[] = [];
 
 		for (const testCase of testCases) {
+			// Pre-create assertion scorers once per test case to avoid redundant
+			// instantiation and prevent duplicate-ID SQLite UNIQUE collisions.
+			const preparedScorers = this.prepareCaseScorers(testCase);
+
 			for (const providerId of config.providerIds) {
-				if (signal?.aborted) {
-					continue;
-				}
-
 				const provider = this.providers.get(providerId);
-				if (!provider) {
-					failedCases++;
-					this.eventBus.emit({
-						type: "case:failed",
-						runId: run.id,
-						testCaseId: testCase.id,
-						providerId,
-						error: `Provider "${providerId}" not found`,
-						timestamp: new Date().toISOString(),
-					});
-					continue;
-				}
 
-				const task = concurrency.run(async () => {
+				for (let trialIndex = 0; trialIndex < trials; trialIndex++) {
 					if (signal?.aborted) {
-						throw new CancellationError();
+						continue;
 					}
-					this.eventBus.emit({
-						type: "case:started",
-						runId: run.id,
-						testCaseId: testCase.id,
-						providerId,
-						timestamp: new Date().toISOString(),
-					});
 
-					try {
-						// Pre-create scorers from assertions before any provider call
-						// so invalid assertion types fail fast (no wasted API calls)
-						let caseScorers: Array<{ scorer: IScorer; expected: string }>;
-						if (testCase.assert && testCase.assert.length > 0) {
-							caseScorers = testCase.assert.map((a) => ({
-								scorer: createScorerFromAssertion(a),
-								expected: a.value,
-							}));
-						} else {
-							caseScorers = this.scorers.map((s) => ({
-								scorer: s,
-								expected: testCase.expected,
-							}));
-						}
-
-						// Interpolate templates with test case context
-						const context = testCase.context ?? {};
-						const hasContext = Object.keys(context).length > 0;
-
-						let providerInput: string | ChatMessage[];
-						if (testCase.messages) {
-							providerInput = hasContext
-								? interpolateMessages(testCase.messages, context)
-								: testCase.messages;
-						} else {
-							providerInput = hasContext ? interpolate(testCase.input, context) : testCase.input;
-						}
-
-						// Interpolate system message if provider has one and context exists
-						let configOverrides: Partial<ProviderConfig> | undefined;
-						if (hasContext && provider.systemMessage) {
-							configOverrides = {
-								systemMessage: interpolate(provider.systemMessage, context),
-							};
-						}
-
-						// Include responseFormat in config so it becomes part of the cache key
-						if (provider.responseFormat) {
-							configOverrides = {
-								...configOverrides,
-								responseFormat: provider.responseFormat,
-							};
-						}
-
-						configOverrides = {
-							...configOverrides,
-							timeoutMs: config.timeoutMs,
-						};
-
-						// Include tools config in overrides for cache key differentiation
-						if (provider.tools) {
-							configOverrides = { ...configOverrides, tools: provider.tools };
-						}
-						if (provider.toolChoice) {
-							configOverrides = { ...configOverrides, toolChoice: provider.toolChoice };
-						}
-
-						// Check cache before calling provider
-						let response: ProviderResponse;
-						let cached = false;
-
-						if (this.cacheManager) {
-							const cachedResponse = await this.cacheManager.get(
-								providerId,
-								provider.model,
-								providerInput,
-								configOverrides,
-							);
-							if (cachedResponse) {
-								response = cachedResponse;
-								cached = true;
-								this.cacheHits++;
-							} else {
-								response = await retry.execute(
-									() => provider.generate(providerInput, configOverrides),
-									signal,
-								);
-								if (response.error) {
-									throw new Error(response.error);
-								}
-								await this.cacheManager.set(
-									providerId,
-									provider.model,
-									providerInput,
-									configOverrides,
-									response,
-								);
-							}
-						} else {
-							response = await retry.execute(
-								() => provider.generate(providerInput, configOverrides),
-								signal,
-							);
-							if (response.error) {
-								throw new Error(response.error);
-							}
-						}
-
-						// Calculate cost once
-						const cost = this.costCalculator.calculate(
-							provider.model,
-							provider.type,
-							response.tokenUsage,
-						);
-
-						// Save result
-						const result = await this.evalResultRepo.create({
-							runId: run.id,
-							testCaseId: testCase.id,
-							providerId,
-							input: testCase.input,
-							output: response.output,
-							expected: testCase.expected,
-							latencyMs: response.latencyMs,
-							timeToFirstTokenMs: response.timeToFirstTokenMs,
-							inputTokens: response.tokenUsage.inputTokens,
-							outputTokens: response.tokenUsage.outputTokens,
-							totalTokens: response.tokenUsage.totalTokens,
-							cost: cost.totalCost,
-							toolCalls: response.toolCalls,
-						});
-
-						// Run scorers (pre-created from assertions or global scorers)
-						// Merge response.toolCalls into context so agent scorers can access them
-						const scorerContext = {
-							...testCase.context,
-							toolCalls: response.toolCalls,
-						};
-						const scores: ScoreResult[] = [];
-						for (const { scorer, expected } of caseScorers) {
-							const scoreResult = await scorer.score(
-								response.output,
-								expected,
-								testCase.input,
-								scorerContext,
-							);
-							scores.push(scoreResult);
-						}
-
-						// Save scores
-						await this.scoreRepo.createMany(result.id, scores);
-
-						// Save cost record
-						await this.costRecordRepo.create({
-							runId: run.id,
-							providerId,
-							model: provider.model,
-							inputTokens: response.tokenUsage.inputTokens,
-							outputTokens: response.tokenUsage.outputTokens,
-							totalTokens: response.tokenUsage.totalTokens,
-							inputCost: cost.inputCost,
-							outputCost: cost.outputCost,
-							totalCost: cost.totalCost,
-						});
-
-						// Update counters after all async work completes
-						completedCases++;
-						totalCost += cost.totalCost;
-						totalTokens += response.tokenUsage.totalTokens;
-						totalLatency += response.latencyMs;
-
-						this.eventBus.emit({
-							type: "case:completed",
-							runId: run.id,
-							testCaseId: testCase.id,
-							providerId,
-							latencyMs: response.latencyMs,
-							timeToFirstTokenMs: response.timeToFirstTokenMs,
-							cached,
-							scores: scores.map((s) => ({
-								scorerName: s.scorerName,
-								value: s.value,
-							})),
-							timestamp: new Date().toISOString(),
-						});
-					} catch (error) {
-						if (error instanceof CancellationError) {
-							return;
-						}
-
-						failedCases++;
-
-						// Save failed result
-						await this.evalResultRepo.create({
-							runId: run.id,
-							testCaseId: testCase.id,
-							providerId,
-							input: testCase.input,
-							output: "",
-							expected: testCase.expected,
-							error: error instanceof Error ? error.message : String(error),
-							latencyMs: 0,
-							inputTokens: 0,
-							outputTokens: 0,
-							totalTokens: 0,
-						});
-
+					if (!provider) {
+						counters.failedCases++;
 						this.eventBus.emit({
 							type: "case:failed",
 							runId: run.id,
 							testCaseId: testCase.id,
 							providerId,
-							error: error instanceof Error ? error.message : String(error),
+							error: `Provider "${providerId}" not found`,
 							timestamp: new Date().toISOString(),
 						});
+						await this.reportProgress(run.id, totalCount, counters);
+						continue;
 					}
 
-					// Read counters after mutation for accurate progress
-					const currentCompleted = completedCases;
-					const currentFailed = failedCases;
+					const task = concurrency.run(
+						() =>
+							this.executeCase({
+								run,
+								testCase,
+								providerId,
+								provider,
+								trialIndex,
+								totalCount,
+								preparedScorers,
+								retry,
+								counters,
+								outputIndependentCache,
+								signal,
+							}),
+						signal,
+					);
 
-					this.eventBus.emit({
-						type: "run:progress",
-						runId: run.id,
-						completedCases: currentCompleted,
-						totalCases: totalCount,
-						failedCases: currentFailed,
-						timestamp: new Date().toISOString(),
-					});
-
-					await this.evalRunRepo.updateProgress(run.id, {
-						completedCases: currentCompleted,
-						failedCases: currentFailed,
-						totalCost,
-						totalTokens,
-						avgLatencyMs: currentCompleted > 0 ? totalLatency / currentCompleted : undefined,
-					});
-				}, signal);
-
-				tasks.push(task);
+					tasks.push(task);
+				}
 			}
 		}
 
@@ -360,7 +186,7 @@ export class EvaluationEngine {
 
 		const finalStatus: "completed" | "failed" | "cancelled" = signal?.aborted
 			? "cancelled"
-			: failedCases === totalCount
+			: counters.failedCases === totalCount && totalCount > 0
 				? "failed"
 				: "completed";
 		await this.evalRunRepo.updateStatus(run.id, finalStatus);
@@ -369,9 +195,9 @@ export class EvaluationEngine {
 			this.eventBus.emit({
 				type: "run:cancelled",
 				runId: run.id,
-				completedCases,
+				completedCases: counters.completedCases,
 				totalCases: totalCount,
-				failedCases,
+				failedCases: counters.failedCases,
 				timestamp: new Date().toISOString(),
 			});
 		} else if (finalStatus === "completed") {
@@ -379,9 +205,9 @@ export class EvaluationEngine {
 				type: "run:completed",
 				runId: run.id,
 				totalCases: totalCount,
-				failedCases,
-				avgScore: 0,
-				totalCost,
+				failedCases: counters.failedCases,
+				avgScore: counters.scoreCount > 0 ? counters.scoreSum / counters.scoreCount : 0,
+				totalCost: counters.totalCost,
 				timestamp: new Date().toISOString(),
 			});
 		} else {
@@ -392,5 +218,351 @@ export class EvaluationEngine {
 				timestamp: new Date().toISOString(),
 			});
 		}
+	}
+
+	private prepareCaseScorers(testCase: TestCase): PreparedCaseScorers {
+		if (testCase.assert && testCase.assert.length > 0) {
+			try {
+				const assertionScorers = createScorersFromAssertions(testCase.assert);
+				return {
+					ok: true,
+					items: testCase.assert.map((assertion, idx) => ({
+						scorer: assertionScorers[idx],
+						expected: assertion.value,
+					})),
+				};
+			} catch (error) {
+				return { ok: false, error };
+			}
+		}
+
+		return {
+			ok: true,
+			items: this.scorers.map((scorer) => ({
+				scorer,
+				expected: testCase.expected,
+			})),
+		};
+	}
+
+	private resolveInputs(
+		testCase: TestCase,
+		context: Record<string, unknown>,
+		hasContext: boolean,
+	): { providerInput: string | ChatMessage[]; resolvedInput: string } {
+		if (testCase.messages) {
+			const providerInput = hasContext
+				? interpolateMessages(testCase.messages, context)
+				: testCase.messages;
+			const resolvedInput =
+				testCase.input.length > 0
+					? hasContext
+						? interpolate(testCase.input, context)
+						: testCase.input
+					: providerInput.map((m) => `${m.role}: ${m.content}`).join("\n");
+			return { providerInput, resolvedInput };
+		}
+
+		const providerInput = hasContext ? interpolate(testCase.input, context) : testCase.input;
+		return { providerInput, resolvedInput: providerInput };
+	}
+
+	private buildCallConfig(
+		provider: IProvider,
+		context: Record<string, unknown>,
+		hasContext: boolean,
+		timeoutMs: number,
+	): Partial<ProviderConfig> {
+		const configOverrides: Partial<ProviderConfig> = {};
+
+		if (provider.generationConfig) {
+			for (const [key, value] of Object.entries(provider.generationConfig)) {
+				if (value !== undefined) {
+					(configOverrides as Record<string, unknown>)[key] = value;
+				}
+			}
+		}
+
+		if (provider.systemMessage !== undefined && configOverrides.systemMessage === undefined) {
+			configOverrides.systemMessage = provider.systemMessage;
+		}
+		if (provider.responseFormat !== undefined && configOverrides.responseFormat === undefined) {
+			configOverrides.responseFormat = provider.responseFormat;
+		}
+		if (provider.tools !== undefined && configOverrides.tools === undefined) {
+			configOverrides.tools = provider.tools;
+		}
+		if (provider.toolChoice !== undefined && configOverrides.toolChoice === undefined) {
+			configOverrides.toolChoice = provider.toolChoice;
+		}
+
+		if (hasContext && configOverrides.systemMessage) {
+			configOverrides.systemMessage = interpolate(configOverrides.systemMessage, context);
+		}
+
+		configOverrides.timeoutMs = timeoutMs;
+		return configOverrides;
+	}
+
+	private scoreOutput(
+		caseScorers: CaseScorerEntry[],
+		output: string,
+		input: string,
+		scorerContext: Record<string, unknown>,
+		testCaseId: string,
+		outputIndependentCache: Map<string, Promise<ScoreResult>>,
+	): Promise<ScoreResult[]> {
+		return Promise.all(
+			caseScorers.map(({ scorer, expected }) => {
+				if (scorer.outputIndependent) {
+					const memoKey = `${testCaseId}:${scorer.id}`;
+					let pending = outputIndependentCache.get(memoKey);
+					if (!pending) {
+						pending = scorer.score(output, expected, input, scorerContext);
+						pending.catch(() => {
+							if (outputIndependentCache.get(memoKey) === pending) {
+								outputIndependentCache.delete(memoKey);
+							}
+						});
+						outputIndependentCache.set(memoKey, pending);
+					}
+					return pending;
+				}
+				return scorer.score(output, expected, input, scorerContext);
+			}),
+		);
+	}
+
+	private async executeCase(params: ExecuteCaseParams): Promise<void> {
+		const {
+			run,
+			testCase,
+			providerId,
+			provider,
+			trialIndex,
+			totalCount,
+			preparedScorers,
+			retry,
+			counters,
+			outputIndependentCache,
+			signal,
+		} = params;
+
+		if (signal?.aborted) {
+			throw new CancellationError();
+		}
+
+		this.eventBus.emit({
+			type: "case:started",
+			runId: run.id,
+			testCaseId: testCase.id,
+			providerId,
+			timestamp: new Date().toISOString(),
+		});
+
+		const context = testCase.context ?? {};
+		const hasContext = Object.keys(context).length > 0;
+		const { providerInput, resolvedInput } = this.resolveInputs(testCase, context, hasContext);
+		let resultPersisted = false;
+
+		try {
+			if (!preparedScorers.ok) {
+				throw preparedScorers.error;
+			}
+
+			const configOverrides = this.buildCallConfig(
+				provider,
+				context,
+				hasContext,
+				run.config.timeoutMs,
+			);
+
+			let response: ProviderResponse;
+			let cached = false;
+
+			if (this.cacheManager) {
+				const cachedResponse = await this.cacheManager.get(
+					providerId,
+					provider.model,
+					providerInput,
+					configOverrides,
+					trialIndex,
+				);
+				if (cachedResponse) {
+					response = cachedResponse;
+					cached = true;
+					this.cacheHits++;
+				} else {
+					response = await retry.execute(
+						() => provider.generate(providerInput, { ...configOverrides, signal }),
+						signal,
+					);
+					if (response.error) {
+						throw new Error(response.error);
+					}
+					await this.cacheManager.set(
+						providerId,
+						provider.model,
+						providerInput,
+						configOverrides,
+						response,
+						trialIndex,
+					);
+				}
+			} else {
+				response = await retry.execute(
+					() => provider.generate(providerInput, { ...configOverrides, signal }),
+					signal,
+				);
+				if (response.error) {
+					throw new Error(response.error);
+				}
+			}
+
+			// Compute scores BEFORE persisting the result row so scorer failures
+			// cleanly fall into the catch block and insert a single failed row.
+			const scorerContext = {
+				...testCase.context,
+				toolCalls: response.toolCalls,
+			};
+			const scores = await this.scoreOutput(
+				preparedScorers.items,
+				response.output,
+				resolvedInput,
+				scorerContext,
+				testCase.id,
+				outputIndependentCache,
+			);
+
+			const cost = cached
+				? { inputCost: 0, outputCost: 0, totalCost: 0 }
+				: this.costCalculator.calculate(provider.model, provider.type, response.tokenUsage);
+
+			const result = await this.evalResultRepo.create({
+				runId: run.id,
+				testCaseId: testCase.id,
+				providerId,
+				trialIndex,
+				input: resolvedInput,
+				output: response.output,
+				expected: testCase.expected,
+				latencyMs: response.latencyMs,
+				timeToFirstTokenMs: response.timeToFirstTokenMs,
+				inputTokens: response.tokenUsage.inputTokens,
+				outputTokens: response.tokenUsage.outputTokens,
+				totalTokens: response.tokenUsage.totalTokens,
+				cost: cost.totalCost,
+				toolCalls: response.toolCalls,
+			});
+			resultPersisted = true;
+
+			await this.scoreRepo.createMany(result.id, scores);
+
+			if (!cached) {
+				await this.costRecordRepo.create({
+					runId: run.id,
+					providerId,
+					model: provider.model,
+					inputTokens: response.tokenUsage.inputTokens,
+					outputTokens: response.tokenUsage.outputTokens,
+					totalTokens: response.tokenUsage.totalTokens,
+					inputCost: cost.inputCost,
+					outputCost: cost.outputCost,
+					totalCost: cost.totalCost,
+				});
+			}
+
+			counters.completedCases++;
+			counters.totalCost += cost.totalCost;
+			counters.totalTokens += response.tokenUsage.totalTokens;
+			if (!cached) {
+				counters.uncachedCompleted++;
+				counters.uncachedLatencySum += response.latencyMs;
+			}
+			for (const score of scores) {
+				counters.scoreSum += score.value;
+				counters.scoreCount++;
+			}
+
+			this.eventBus.emit({
+				type: "case:completed",
+				runId: run.id,
+				testCaseId: testCase.id,
+				providerId,
+				latencyMs: response.latencyMs,
+				timeToFirstTokenMs: response.timeToFirstTokenMs,
+				cached,
+				scores: scores.map((s) => ({
+					scorerName: s.scorerName,
+					value: s.value,
+				})),
+				timestamp: new Date().toISOString(),
+			});
+		} catch (error) {
+			if (error instanceof CancellationError) {
+				return;
+			}
+
+			counters.failedCases++;
+			const errorMessage = error instanceof Error ? error.message : String(error);
+
+			if (!resultPersisted) {
+				await this.evalResultRepo.create({
+					runId: run.id,
+					testCaseId: testCase.id,
+					providerId,
+					trialIndex,
+					input: resolvedInput,
+					output: "",
+					expected: testCase.expected,
+					error: errorMessage,
+					latencyMs: 0,
+					inputTokens: 0,
+					outputTokens: 0,
+					totalTokens: 0,
+				});
+			}
+
+			this.eventBus.emit({
+				type: "case:failed",
+				runId: run.id,
+				testCaseId: testCase.id,
+				providerId,
+				error: errorMessage,
+				timestamp: new Date().toISOString(),
+			});
+		}
+
+		await this.reportProgress(run.id, totalCount, counters);
+	}
+
+	private async reportProgress(
+		runId: string,
+		totalCount: number,
+		counters: RunCounters,
+	): Promise<void> {
+		const avgLatencyMs =
+			counters.uncachedCompleted > 0
+				? counters.uncachedLatencySum / counters.uncachedCompleted
+				: counters.completedCases > 0
+					? 0
+					: undefined;
+
+		this.eventBus.emit({
+			type: "run:progress",
+			runId,
+			completedCases: counters.completedCases,
+			totalCases: totalCount,
+			failedCases: counters.failedCases,
+			timestamp: new Date().toISOString(),
+		});
+
+		await this.evalRunRepo.updateProgress(runId, {
+			completedCases: counters.completedCases,
+			failedCases: counters.failedCases,
+			totalCost: counters.totalCost,
+			totalTokens: counters.totalTokens,
+			avgLatencyMs,
+		});
 	}
 }
