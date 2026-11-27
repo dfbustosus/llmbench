@@ -18,6 +18,7 @@ export function renderResultsTable(
 			scorerNames.add(s.scorerName);
 		}
 	}
+	const scorerCols = [...scorerNames];
 
 	const hasTtft = results.some((r) => r.timeToFirstTokenMs != null);
 	const head = [
@@ -25,7 +26,7 @@ export function renderResultsTable(
 		"Input",
 		"Expected",
 		"Output",
-		...scorerNames,
+		...scorerCols,
 		"Latency",
 		...(hasTtft ? ["TTFT"] : []),
 		"Cost",
@@ -33,16 +34,7 @@ export function renderResultsTable(
 
 	const table = new Table({
 		head: head.map((h) => chalk.cyan(h)),
-		colWidths: [
-			4,
-			30,
-			20,
-			30,
-			...Array.from(scorerNames).map(() => 12),
-			10,
-			...(hasTtft ? [8] : []),
-			10,
-		],
+		colWidths: [4, 30, 20, 30, ...scorerCols.map(() => 12), 10, ...(hasTtft ? [8] : []), 10],
 		wordWrap: true,
 	});
 
@@ -50,8 +42,9 @@ export function renderResultsTable(
 
 	results.forEach((result, i) => {
 		const resultScores = scores.get(result.id) ?? [];
-		const scoreValues = Array.from(scorerNames).map((name) => {
-			const s = resultScores.find((sc) => sc.scorerName === name);
+		const scoreMap = new Map(resultScores.map((sc) => [sc.scorerName, sc]));
+		const scoreValues = scorerCols.map((name) => {
+			const s = scoreMap.get(name);
 			if (!s) return chalk.dim("-");
 			const color = s.value >= 0.8 ? chalk.green : s.value >= 0.5 ? chalk.yellow : chalk.red;
 			return color(s.value.toFixed(2));
