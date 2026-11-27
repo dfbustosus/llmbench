@@ -20,13 +20,16 @@ export const ErrorCode = {
 	SCORER_INVALID_CONFIG: "SCORER_INVALID_CONFIG",
 	SCORER_UNSUPPORTED_INLINE: "SCORER_UNSUPPORTED_INLINE",
 
-	// Timeout
+	// Timeout & cancellation
 	TIMEOUT: "TIMEOUT",
+	CANCELLED: "CANCELLED",
 } as const;
 
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode];
 
-const RETRYABLE_STATUS_CODES = new Set([429, 500, 502, 503, 504]);
+export const RETRYABLE_STATUS_CODES: ReadonlySet<number> = new Set([
+	408, 429, 500, 502, 503, 504, 529,
+]);
 
 /** Base error class for all LLMBench operational errors. */
 export class LLMBenchError extends Error {
@@ -55,11 +58,17 @@ export class ProviderError extends LLMBenchError {
 	readonly providerName: string;
 	readonly providerType: string;
 	readonly statusCode?: number;
+	readonly retryAfterMs?: number;
 
 	constructor(
 		code: ErrorCode,
 		message: string,
-		details: { providerName: string; providerType: string; statusCode?: number },
+		details: {
+			providerName: string;
+			providerType: string;
+			statusCode?: number;
+			retryAfterMs?: number;
+		},
 		options?: ErrorOptions,
 	) {
 		super(code, message, options);
@@ -67,6 +76,7 @@ export class ProviderError extends LLMBenchError {
 		this.providerName = details.providerName;
 		this.providerType = details.providerType;
 		this.statusCode = details.statusCode;
+		this.retryAfterMs = details.retryAfterMs;
 	}
 
 	/** Whether this error is transient and the operation should be retried. */
