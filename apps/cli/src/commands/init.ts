@@ -3,7 +3,13 @@ import { resolve } from "node:path";
 import chalk from "chalk";
 import { Command } from "commander";
 
-const YAML_CONFIG_TEMPLATE = (name: string) => `projectName: "${name}"
+export function escapeConfigString(value: string): string {
+	return JSON.stringify(value)
+		.replace(/\u2028/g, "\\u2028")
+		.replace(/\u2029/g, "\\u2029");
+}
+
+export const YAML_CONFIG_TEMPLATE = (name: string) => `projectName: ${escapeConfigString(name)}
 description: "My LLM evaluation project"
 
 providers:
@@ -45,10 +51,12 @@ testCases:
         value: "Shakespeare"
 `;
 
-const TS_CONFIG_TEMPLATE = (name: string) => `import type { LLMBenchConfig } from "@llmbench/types";
+export const TS_CONFIG_TEMPLATE = (
+	name: string,
+) => `import type { LLMBenchConfig } from "@llmbench/types";
 
 const config: LLMBenchConfig = {
-	projectName: "${name}",
+	projectName: ${escapeConfigString(name)},
 	description: "My LLM evaluation project",
 
 	providers: [
