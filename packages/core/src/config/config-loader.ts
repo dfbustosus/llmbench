@@ -8,7 +8,7 @@ import type {
 	ProviderConfig,
 	ScorerConfig,
 } from "@llmbench/types";
-import { ConfigError, ErrorCode } from "@llmbench/types";
+import { ConfigError, ErrorCode, PROVIDER_TYPES, SCORER_TYPES } from "@llmbench/types";
 import { parse as parseYaml } from "yaml";
 
 const JS_CONFIG_FILES = ["llmbench.config.ts", "llmbench.config.js", "llmbench.config.mjs"];
@@ -16,6 +16,8 @@ const YAML_CONFIG_FILES = ["llmbench.config.yaml", "llmbench.config.yml"];
 const CONFIG_FILES = [...JS_CONFIG_FILES, ...YAML_CONFIG_FILES];
 
 const YAML_EXTENSIONS = new Set([".yaml", ".yml"]);
+const VALID_PROVIDER_TYPES: ReadonlySet<string> = new Set(PROVIDER_TYPES);
+const VALID_SCORER_TYPES: ReadonlySet<string> = new Set(SCORER_TYPES);
 
 function isYamlFile(filePath: string): boolean {
 	return YAML_EXTENSIONS.has(extname(filePath).toLowerCase());
@@ -110,6 +112,10 @@ export function validateConfig(config: unknown): asserts config is LLMBenchConfi
 		validateScorerConfig(c.scorers[i], i);
 	}
 
+	if (c.defaults !== undefined) {
+		validateDefaultsConfig(c.defaults);
+	}
+
 	if (c.gate !== undefined) {
 		validateGateConfig(c.gate);
 	}
@@ -128,22 +134,11 @@ function validateProviderConfig(
 	}
 
 	const p = provider as Record<string, unknown>;
-	const validTypes = [
-		"openai",
-		"azure-openai",
-		"anthropic",
-		"google",
-		"mistral",
-		"together",
-		"bedrock",
-		"ollama",
-		"custom",
-	];
 
-	if (typeof p.type !== "string" || !validTypes.includes(p.type)) {
+	if (typeof p.type !== "string" || !VALID_PROVIDER_TYPES.has(p.type)) {
 		throw new ConfigError(
 			ErrorCode.CONFIG_VALIDATION,
-			`providers[${index}].type must be one of: ${validTypes.join(", ")}`,
+			`providers[${index}].type must be one of: ${PROVIDER_TYPES.join(", ")}`,
 		);
 	}
 	if (typeof p.name !== "string" || !p.name) {
@@ -255,11 +250,42 @@ function validateScorerConfig(scorer: unknown, index: number): asserts scorer is
 			`scorers[${index}].name must be a non-empty string`,
 		);
 	}
-	if (typeof s.type !== "string" || !s.type) {
+	if (typeof s.type !== "string" || !VALID_SCORER_TYPES.has(s.type)) {
 		throw new ConfigError(
 			ErrorCode.CONFIG_VALIDATION,
-			`scorers[${index}].type must be a non-empty string`,
+			`scorers[${index}].type must be one of: ${SCORER_TYPES.join(", ")}`,
 		);
+	}
+}
+
+function validateDefaultsConfig(defaults: unknown): void {
+	if (!defaults || typeof defaults !== "object" || Array.isArray(defaults)) {
+		throw new ConfigError(ErrorCode.CONFIG_VALIDATION, "defaults must be an object");
+	}
+
+	const d = defaults as Record<string, unknown>;
+
+	if (d.trials !== undefined) {
+		if (typeof d.trials !== "number" || !Number.isInteger(d.trials) || d.trials < 1) {
+			throw new ConfigError(
+				ErrorCode.CONFIG_VALIDATION,
+				"defaults.trials must be a positive integer",
+			);
+		}
+	}
+
+	if (d.passThreshold !== undefined) {
+		if (
+			typeof d.passThreshold !== "number" ||
+			!Number.isFinite(d.passThreshold) ||
+			d.passThreshold < 0 ||
+			d.passThreshold > 1
+		) {
+			throw new ConfigError(
+				ErrorCode.CONFIG_VALIDATION,
+				"defaults.passThreshold must be a number between 0 and 1",
+			);
+		}
 	}
 }
 
