@@ -42,6 +42,28 @@ describe("interpolate", () => {
 		const result = interpolate("{{x}} + {{x}} = {{y}}", { x: "1", y: "2" });
 		expect(result).toBe("1 + 1 = 2");
 	});
+
+	it("should not leak Object.prototype properties", () => {
+		const result = interpolate("{{constructor}} {{toString}} {{hasOwnProperty}}", {});
+		expect(result).toBe("{{constructor}} {{toString}} {{hasOwnProperty}}");
+	});
+
+	it("should serialize object and array context values with JSON.stringify", () => {
+		const result = interpolate("User: {{user}}, Tags: {{tags}}", {
+			user: { name: "Alice", id: 1 },
+			tags: ["a", "b"],
+		});
+		expect(result).toBe('User: {"name":"Alice","id":1}, Tags: ["a","b"]');
+	});
+
+	it("should support optional whitespace inside braces", () => {
+		const result = interpolate("Hello {{ name }}, age {{  age}} in {{city  }}", {
+			name: "Alice",
+			age: 30,
+			city: "Paris",
+		});
+		expect(result).toBe("Hello Alice, age 30 in Paris");
+	});
 });
 
 describe("interpolateMessages", () => {
