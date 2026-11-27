@@ -76,7 +76,7 @@ export class FaithfulnessScorer implements IScorer {
 
 		const supported = verdicts.filter((v) => v.supported).length;
 		const total = claims.length;
-		const value = total > 0 ? supported / total : 0;
+		const value = total > 0 ? Math.max(0, Math.min(1, supported / total)) : 0;
 
 		return {
 			scorerId: this.id,
