@@ -47,16 +47,16 @@ export class JsonMatchScorer implements IScorer {
 		}
 
 		if (Array.isArray(expected)) {
-			if (!Array.isArray(actual)) return false;
+			if (!Array.isArray(actual) || actual.length < expected.length) return false;
 			return expected.every((item, i) => this.partialMatch(actual[i], item));
 		}
 
-		if (typeof actual !== "object" || actual === null) return false;
+		if (typeof actual !== "object" || actual === null || Array.isArray(actual)) return false;
 		const actualObj = actual as Record<string, unknown>;
 		const expectedObj = expected as Record<string, unknown>;
 
-		return Object.keys(expectedObj).every((key) =>
-			this.partialMatch(actualObj[key], expectedObj[key]),
+		return Object.keys(expectedObj).every(
+			(key) => Object.hasOwn(actualObj, key) && this.partialMatch(actualObj[key], expectedObj[key]),
 		);
 	}
 
