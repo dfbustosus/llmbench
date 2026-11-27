@@ -1,6 +1,7 @@
 import type {
 	ChatMessage,
 	ProviderConfig,
+	ProviderGenerateOptions,
 	ProviderResponse,
 	TokenUsage,
 	ToolCall,
@@ -20,9 +21,67 @@ export class AnthropicProvider extends BaseProvider {
 		this.baseUrl = config.baseUrl || "https://api.anthropic.com/v1";
 	}
 
+	private buildRequestBody(
+		input: string | ChatMessage[],
+		cfg: ProviderConfig,
+		overrides: ProviderGenerateOptions | undefined,
+		stream: boolean,
+	): Record<string, unknown> {
+		const allMessages = this.buildMessages(input, overrides);
+
+		// Anthropic requires system message as a separate top-level field
+		const systemMessages = allMessages.filter((m) => m.role === "system");
+		const nonSystemMessages = allMessages.filter((m) => m.role !== "system");
+		let systemText = systemMessages.map((m) => m.content).join("\n\n");
+
+		if (cfg.responseFormat?.type === "json_object") {
+			if (!this.jsonModeWarned) {
+				console.warn(
+					"[llmbench] Anthropic does not natively support JSON mode. " +
+						"Adding system prompt instruction for JSON output.",
+				);
+				this.jsonModeWarned = true;
+			}
+			systemText = this.ensureJsonInstruction(systemText);
+		}
+
+		const body: Record<string, unknown> = {
+			model: cfg.model,
+			max_tokens: cfg.maxTokens ?? 1024,
+			messages: nonSystemMessages.map((m) => ({ role: m.role, content: m.content })),
+			temperature: cfg.temperature ?? 0,
+			top_p: cfg.topP,
+			stop_sequences: cfg.stopSequences,
+		};
+
+		if (stream) {
+			body.stream = true;
+		}
+		if (systemText) {
+			body.system = systemText;
+		}
+		if (!stream && cfg.tools?.length) {
+			body.tools = cfg.tools.map((t) => ({
+				name: t.function.name,
+				description: t.function.description,
+				input_schema: t.function.parameters ?? { type: "object" },
+			}));
+		}
+		if (!stream && cfg.toolChoice != null) {
+			if (cfg.toolChoice === "auto") body.tool_choice = { type: "auto" };
+			else if (cfg.toolChoice === "required") body.tool_choice = { type: "any" };
+			else if (cfg.toolChoice === "none") {
+				// Omit tools entirely for "none"
+				delete body.tools;
+			} else body.tool_choice = { type: "tool", name: cfg.toolChoice.function.name };
+		}
+
+		return body;
+	}
+
 	async generate(
 		input: string | ChatMessage[],
-		overrides?: Partial<ProviderConfig>,
+		overrides?: ProviderGenerateOptions,
 	): Promise<ProviderResponse> {
 		const cfg = this.mergeConfig(overrides);
 
@@ -33,53 +92,7 @@ export class AnthropicProvider extends BaseProvider {
 		const startTime = Date.now();
 
 		try {
-			const allMessages = this.buildMessages(input, overrides);
-
-			// Anthropic requires system message as a separate top-level field
-			const systemMessages = allMessages.filter((m) => m.role === "system");
-			const nonSystemMessages = allMessages.filter((m) => m.role !== "system");
-			let systemText = systemMessages.map((m) => m.content).join("\n\n");
-
-			if (cfg.responseFormat?.type === "json_object") {
-				if (!this.jsonModeWarned) {
-					console.warn(
-						"[llmbench] Anthropic does not natively support JSON mode. " +
-							"Adding system prompt instruction for JSON output.",
-					);
-					this.jsonModeWarned = true;
-				}
-				const jsonInstruction =
-					"You must respond with valid JSON only. No markdown, no explanation, just valid JSON.";
-				systemText = systemText ? `${systemText}\n\n${jsonInstruction}` : jsonInstruction;
-			}
-
-			const body: Record<string, unknown> = {
-				model: cfg.model,
-				max_tokens: cfg.maxTokens ?? 1024,
-				messages: nonSystemMessages.map((m) => ({ role: m.role, content: m.content })),
-				temperature: cfg.temperature ?? 0,
-				top_p: cfg.topP,
-				stop_sequences: cfg.stopSequences,
-			};
-
-			if (systemText) {
-				body.system = systemText;
-			}
-			if (cfg.tools?.length) {
-				body.tools = cfg.tools.map((t) => ({
-					name: t.function.name,
-					description: t.function.description,
-					input_schema: t.function.parameters ?? { type: "object" },
-				}));
-			}
-			if (cfg.toolChoice != null) {
-				if (cfg.toolChoice === "auto") body.tool_choice = { type: "auto" };
-				else if (cfg.toolChoice === "required") body.tool_choice = { type: "any" };
-				else if (cfg.toolChoice === "none") {
-					// Omit tools entirely for "none"
-					delete body.tools;
-				} else body.tool_choice = { type: "tool", name: cfg.toolChoice.function.name };
-			}
+			const body = this.buildRequestBody(input, cfg, overrides, false);
 
 			const response = await fetch(`${this.baseUrl}/messages`, {
 				method: "POST",
@@ -89,21 +102,17 @@ export class AnthropicProvider extends BaseProvider {
 					"anthropic-version": "2023-06-01",
 				},
 				body: JSON.stringify(body),
-				signal: this.createTimeoutSignal(cfg.timeoutMs),
+				signal: this.buildRequestSignal(cfg.timeoutMs, overrides?.signal),
+				redirect: "error",
 			});
+
+			if (!response.ok) {
+				const errorMsg = await this.parseErrorBody(response);
+				throw this.createHttpProviderError(response, errorMsg);
+			}
 
 			const data = (await response.json()) as Record<string, unknown>;
 			const latencyMs = Date.now() - startTime;
-
-			if (!response.ok) {
-				const err = data.error as Record<string, unknown> | undefined;
-				return {
-					output: "",
-					latencyMs,
-					tokenUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
-					error: (err?.message as string) || `HTTP ${response.status}`,
-				};
-			}
 
 			const content = data.content as
 				| Array<{ type: string; text?: string; id?: string; name?: string; input?: unknown }>
@@ -142,6 +151,7 @@ export class AnthropicProvider extends BaseProvider {
 				toolCalls,
 			};
 		} catch (error) {
+			this.rethrowOperationalError(error, cfg.timeoutMs, overrides?.signal);
 			const latencyMs = Date.now() - startTime;
 			return {
 				output: "",
@@ -155,7 +165,7 @@ export class AnthropicProvider extends BaseProvider {
 	private async generateStreaming(
 		input: string | ChatMessage[],
 		cfg: ProviderConfig,
-		overrides?: Partial<ProviderConfig>,
+		overrides?: ProviderGenerateOptions,
 	): Promise<ProviderResponse> {
 		const startTime = Date.now();
 		let timeToFirstTokenMs: number | undefined;
@@ -163,35 +173,7 @@ export class AnthropicProvider extends BaseProvider {
 		const tokenUsage: TokenUsage = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
 
 		try {
-			const allMessages = this.buildMessages(input, overrides);
-			const systemMessages = allMessages.filter((m) => m.role === "system");
-			const nonSystemMessages = allMessages.filter((m) => m.role !== "system");
-			let systemText = systemMessages.map((m) => m.content).join("\n\n");
-
-			if (cfg.responseFormat?.type === "json_object") {
-				if (!this.jsonModeWarned) {
-					console.warn(
-						"[llmbench] Anthropic does not natively support JSON mode. " +
-							"Adding system prompt instruction for JSON output.",
-					);
-					this.jsonModeWarned = true;
-				}
-				const jsonInstruction =
-					"You must respond with valid JSON only. No markdown, no explanation, just valid JSON.";
-				systemText = systemText ? `${systemText}\n\n${jsonInstruction}` : jsonInstruction;
-			}
-
-			const body: Record<string, unknown> = {
-				model: cfg.model,
-				max_tokens: cfg.maxTokens ?? 1024,
-				messages: nonSystemMessages.map((m) => ({ role: m.role, content: m.content })),
-				temperature: cfg.temperature ?? 0,
-				top_p: cfg.topP,
-				stop_sequences: cfg.stopSequences,
-				stream: true,
-			};
-
-			if (systemText) body.system = systemText;
+			const body = this.buildRequestBody(input, cfg, overrides, true);
 
 			const response = await fetch(`${this.baseUrl}/messages`, {
 				method: "POST",
@@ -201,18 +183,13 @@ export class AnthropicProvider extends BaseProvider {
 					"anthropic-version": "2023-06-01",
 				},
 				body: JSON.stringify(body),
-				signal: this.createTimeoutSignal(cfg.timeoutMs),
+				signal: this.buildRequestSignal(cfg.timeoutMs, overrides?.signal),
+				redirect: "error",
 			});
 
 			if (!response.ok) {
-				const data = (await response.json()) as Record<string, unknown>;
-				const err = data.error as Record<string, unknown> | undefined;
-				return {
-					output: "",
-					latencyMs: Date.now() - startTime,
-					tokenUsage,
-					error: (err?.message as string) || `HTTP ${response.status}`,
-				};
+				const errorMsg = await this.parseErrorBody(response);
+				throw this.createHttpProviderError(response, errorMsg);
 			}
 
 			if (!response.body) {
@@ -226,6 +203,31 @@ export class AnthropicProvider extends BaseProvider {
 			for await (const event of parseSSE(response.body)) {
 				const parsed = JSON.parse(event.data) as Record<string, unknown>;
 
+				if (event.event === "error") {
+					const err = parsed.error as Record<string, unknown> | undefined;
+					const errMsg =
+						(err?.message as string) || (parsed.message as string) || "Anthropic streaming error";
+					const errType = err?.type as string | undefined;
+					const code =
+						errType === "rate_limit_error"
+							? ErrorCode.PROVIDER_RATE_LIMIT
+							: errType === "authentication_error"
+								? ErrorCode.PROVIDER_AUTH_ERROR
+								: ErrorCode.PROVIDER_API_ERROR;
+					const statusCode =
+						errType === "overloaded_error"
+							? 529
+							: errType === "rate_limit_error"
+								? 429
+								: errType === "api_error"
+									? 500
+									: undefined;
+					throw new ProviderError(code, `Anthropic stream error: ${errMsg}`, {
+						providerName: this.name,
+						providerType: this.type,
+						statusCode,
+					});
+				}
 				if (event.event === "message_start") {
 					const msg = parsed.message as Record<string, unknown> | undefined;
 					const usage = msg?.usage as Record<string, number> | undefined;
@@ -259,6 +261,7 @@ export class AnthropicProvider extends BaseProvider {
 				tokenUsage,
 			};
 		} catch (error) {
+			this.rethrowOperationalError(error, cfg.timeoutMs, overrides?.signal);
 			return {
 				output: chunks.join(""),
 				latencyMs: Date.now() - startTime,
