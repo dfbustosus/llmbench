@@ -42,9 +42,27 @@ export class CacheRepository {
 			toolCalls: data.toolCalls ?? null,
 		};
 
-		this.db.insert(cacheEntries).values(entry).run();
+		const row = this.db
+			.insert(cacheEntries)
+			.values(entry)
+			.onConflictDoUpdate({
+				target: cacheEntries.cacheKey,
+				set: {
+					model: entry.model,
+					input: entry.input,
+					output: entry.output,
+					tokenUsage: entry.tokenUsage,
+					latencyMs: entry.latencyMs,
+					createdAt: entry.createdAt,
+					expiresAt: entry.expiresAt,
+					hits: 0,
+					toolCalls: entry.toolCalls,
+				},
+			})
+			.returning()
+			.get();
 
-		return this.toEntry(entry);
+		return this.toEntry(row ?? entry);
 	}
 
 	async incrementHits(id: string): Promise<void> {
