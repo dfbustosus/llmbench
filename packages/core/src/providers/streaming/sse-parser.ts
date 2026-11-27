@@ -3,9 +3,34 @@ export interface SSEEvent {
 	data: string;
 }
 
+function parseSSEBlock(block: string): SSEEvent | undefined {
+	if (!block.trim()) return undefined;
+
+	let event: string | undefined;
+	const dataLines: string[] = [];
+
+	for (const line of block.split(/\r?\n/)) {
+		if (line.startsWith("event:")) {
+			const raw = line.slice(6);
+			event = (raw.startsWith(" ") ? raw.slice(1) : raw).trim();
+		} else if (line.startsWith("data:")) {
+			const raw = line.slice(5);
+			// Per WHATWG SSE spec, strip at most one leading U+0020 SPACE
+			dataLines.push(raw.startsWith(" ") ? raw.slice(1) : raw);
+		}
+		// Ignore comment lines (starting with :) and other fields
+	}
+
+	if (dataLines.length > 0) {
+		return { event, data: dataLines.join("\n") };
+	}
+	return undefined;
+}
+
 /**
  * Parse a Server-Sent Events stream from a ReadableStream<Uint8Array>.
- * Handles chunk boundaries, multi-line data fields, and event types.
+ * Handles chunk boundaries, CRLF and LF line endings, multi-line data fields,
+ * and event types per the WHATWG SSE specification.
  * Yields each complete SSE event as { event?, data }.
  */
 export async function* parseSSE(body: ReadableStream<Uint8Array>): AsyncGenerator<SSEEvent> {
@@ -20,45 +45,23 @@ export async function* parseSSE(body: ReadableStream<Uint8Array>): AsyncGenerato
 
 			buffer += decoder.decode(value, { stream: true });
 
-			// SSE events are separated by double newlines
-			const parts = buffer.split("\n\n");
+			// SSE events are separated by blank lines (\n\n or \r\n\r\n)
+			const parts = buffer.split(/\r?\n\r?\n/);
 			// Last part may be incomplete — keep it in buffer
 			buffer = parts.pop() ?? "";
 
 			for (const part of parts) {
-				if (!part.trim()) continue;
-
-				let event: string | undefined;
-				const dataLines: string[] = [];
-
-				for (const line of part.split("\n")) {
-					if (line.startsWith("event:")) {
-						event = line.slice(6).trim();
-					} else if (line.startsWith("data:")) {
-						dataLines.push(line.slice(5).trimStart());
-					}
-					// Ignore comment lines (starting with :) and other fields
-				}
-
-				if (dataLines.length > 0) {
-					yield { event, data: dataLines.join("\n") };
-				}
+				const parsed = parseSSEBlock(part);
+				if (parsed) yield parsed;
 			}
 		}
 
-		// Flush remaining buffer
+		// Flush any trailing multi-byte sequence and remaining buffered event(s)
+		buffer += decoder.decode();
 		if (buffer.trim()) {
-			const dataLines: string[] = [];
-			let event: string | undefined;
-			for (const line of buffer.split("\n")) {
-				if (line.startsWith("event:")) {
-					event = line.slice(6).trim();
-				} else if (line.startsWith("data:")) {
-					dataLines.push(line.slice(5).trimStart());
-				}
-			}
-			if (dataLines.length > 0) {
-				yield { event, data: dataLines.join("\n") };
+			for (const part of buffer.split(/\r?\n\r?\n/)) {
+				const parsed = parseSSEBlock(part);
+				if (parsed) yield parsed;
 			}
 		}
 	} finally {
