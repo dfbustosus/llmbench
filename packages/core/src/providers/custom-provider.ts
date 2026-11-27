@@ -1,4 +1,9 @@
-import type { ChatMessage, ProviderConfig, ProviderResponse } from "@llmbench/types";
+import type {
+	ChatMessage,
+	ProviderConfig,
+	ProviderGenerateOptions,
+	ProviderResponse,
+} from "@llmbench/types";
 import { BaseProvider } from "./base-provider.js";
 
 export type CustomGenerateFn = (
@@ -16,7 +21,7 @@ export class CustomProvider extends BaseProvider {
 
 	async generate(
 		input: string | ChatMessage[],
-		overrides?: Partial<ProviderConfig>,
+		overrides?: ProviderGenerateOptions,
 	): Promise<ProviderResponse> {
 		const cfg = this.mergeConfig(overrides);
 		return this.generateFn(input, cfg);
