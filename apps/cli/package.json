@@ -1,6 +1,6 @@
 {
 	"name": "@llmbench/cli",
-	"version": "1.0.4",
+	"version": "1.1.0",
 	"description": "Evaluate, compare, and benchmark LLMs from your terminal",
 	"type": "module",
 	"license": "Apache-2.0",
