@@ -7,6 +7,8 @@ export type LLMBenchDB = ReturnType<typeof createDB>;
 export function createDB(dbPath: string = "llmbench.db") {
 	const sqlite = new Database(dbPath);
 	sqlite.pragma("journal_mode = WAL");
+	sqlite.pragma("synchronous = NORMAL");
+	sqlite.pragma("busy_timeout = 5000");
 	sqlite.pragma("foreign_keys = ON");
 
 	const db = drizzle(sqlite, { schema });
@@ -23,7 +25,11 @@ export function createInMemoryDB() {
 	return db;
 }
 
-const SCHEMA_VERSION = 4;
+export function closeDB(db: LLMBenchDB): void {
+	(db as unknown as { $client?: { close?: () => void } }).$client?.close?.();
+}
+
+const SCHEMA_VERSION = 5;
 
 export function initializeDB(db: LLMBenchDB) {
 	// 1. Create schema_migrations table
@@ -45,12 +51,12 @@ export function initializeDB(db: LLMBenchDB) {
 		/* sql */ `SELECT name FROM sqlite_master WHERE type='table' AND name='projects'`,
 	) as unknown | undefined);
 
-	// 4. Create tables with correct schema (CREATE TABLE IF NOT EXISTS is idempotent)
-	createTables(db);
-
-	// 5. Run migrations only for existing databases that need upgrading.
-	//    New databases already have the correct schema from createTables().
-	if (!isNewDB && currentVersion < SCHEMA_VERSION) {
+	// 4. Brand-new databases get the full current schema directly.
+	//    Existing older databases run incremental migrations.
+	//    Already-current databases skip both table creation and dedup scans.
+	if (isNewDB) {
+		createTables(db);
+	} else if (currentVersion < SCHEMA_VERSION) {
 		runMigrations(db, currentVersion);
 	}
 
@@ -137,6 +143,7 @@ function createTables(db: LLMBenchDB) {
 			run_id TEXT NOT NULL REFERENCES eval_runs(id) ON DELETE CASCADE,
 			test_case_id TEXT NOT NULL REFERENCES test_cases(id) ON DELETE CASCADE,
 			provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+			trial_index INTEGER NOT NULL DEFAULT 0,
 			input TEXT NOT NULL,
 			output TEXT NOT NULL,
 			expected TEXT NOT NULL,
@@ -230,6 +237,11 @@ function createIndexes(db: LLMBenchDB) {
 	// eval_runs indexes
 	db.run(`CREATE INDEX IF NOT EXISTS idx_eval_runs_project_id ON eval_runs(project_id)`);
 	db.run(`CREATE INDEX IF NOT EXISTS idx_eval_runs_dataset_id ON eval_runs(dataset_id)`);
+	db.run(
+		`CREATE INDEX IF NOT EXISTS idx_eval_runs_project_created ON eval_runs(project_id, created_at)`,
+	);
+	db.run(`CREATE INDEX IF NOT EXISTS idx_eval_runs_created_at ON eval_runs(created_at)`);
+	db.run(`CREATE INDEX IF NOT EXISTS idx_eval_runs_status ON eval_runs(status)`);
 
 	// eval_results indexes
 	db.run(`CREATE INDEX IF NOT EXISTS idx_eval_results_run_id ON eval_results(run_id)`);
@@ -274,15 +286,15 @@ function createUniqueIndexes(db: LLMBenchDB) {
 
 	// Deduplicate eval_results before creating the unique index
 	const deletedResults = db.run(
-		`DELETE FROM eval_results WHERE id NOT IN (SELECT MIN(id) FROM eval_results GROUP BY run_id, test_case_id, provider_id)`,
+		`DELETE FROM eval_results WHERE id NOT IN (SELECT MIN(id) FROM eval_results GROUP BY run_id, test_case_id, provider_id, trial_index)`,
 	);
 	if (deletedResults.changes > 0) {
 		console.log(
-			`Removed ${deletedResults.changes} duplicate eval result(s) (by run_id, test_case_id, provider_id).`,
+			`Removed ${deletedResults.changes} duplicate eval result(s) (by run_id, test_case_id, provider_id, trial_index).`,
 		);
 	}
 	db.run(
-		`CREATE UNIQUE INDEX IF NOT EXISTS idx_eval_results_unique ON eval_results(run_id, test_case_id, provider_id)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_eval_results_unique ON eval_results(run_id, test_case_id, provider_id, trial_index)`,
 	);
 
 	// Deduplicate providers before creating the unique index
@@ -314,14 +326,16 @@ function runMigrations(db: LLMBenchDB, fromVersion: number) {
 	if (fromVersion < 1) {
 		migrateToV1(db);
 	}
-	if (fromVersion < 2) {
-		migrateToV2(db);
-	}
+	// V2 unique constraints on providers and datasets are ensured by migrateToV5
+	// once all V3-V5 columns (including eval_results.trial_index) are in place.
 	if (fromVersion < 3) {
 		migrateToV3(db);
 	}
 	if (fromVersion < 4) {
 		migrateToV4(db);
+	}
+	if (fromVersion < 5) {
+		migrateToV5(db);
 	}
 }
 
@@ -332,6 +346,31 @@ function columnExists(db: LLMBenchDB, table: string, column: string): boolean {
 }
 
 function migrateToV1(db: LLMBenchDB) {
+	// Ensure tables introduced alongside V1 exist on very old V0 databases
+	db.run(/* sql */ `
+		CREATE TABLE IF NOT EXISTS cache_entries (
+			id TEXT PRIMARY KEY,
+			cache_key TEXT NOT NULL,
+			model TEXT NOT NULL,
+			input TEXT NOT NULL,
+			output TEXT NOT NULL,
+			token_usage TEXT,
+			latency_ms REAL,
+			created_at TEXT NOT NULL,
+			expires_at TEXT,
+			hits INTEGER NOT NULL DEFAULT 0
+		)
+	`);
+	db.run(/* sql */ `
+		CREATE TABLE IF NOT EXISTS eval_events (
+			seq INTEGER PRIMARY KEY AUTOINCREMENT,
+			run_id TEXT NOT NULL,
+			event_type TEXT NOT NULL,
+			payload TEXT NOT NULL,
+			timestamp TEXT NOT NULL
+		)
+	`);
+
 	// Disable FK checks during migration to allow table recreation in any order
 	db.run(`PRAGMA foreign_keys = OFF`);
 
@@ -447,18 +486,6 @@ function migrateToV1(db: LLMBenchDB) {
 
 	// Re-enable FK checks and verify integrity
 	db.run(`PRAGMA foreign_keys = ON`);
-
-	// Recreate all indexes (they are dropped when tables are dropped)
-	createIndexes(db);
-	createUniqueIndexes(db);
-}
-
-function migrateToV2(db: LLMBenchDB) {
-	// V2 adds UNIQUE constraints on providers(project_id, name) and
-	// datasets(project_id, name, version). The dedup + index creation is
-	// handled by createUniqueIndexes() which runs for every init, so we
-	// only need to ensure the indexes are present.
-	createUniqueIndexes(db);
 }
 
 function migrateToV3(db: LLMBenchDB) {
@@ -476,4 +503,16 @@ function migrateToV4(db: LLMBenchDB) {
 	if (!columnExists(db, "eval_results", "time_to_first_token_ms")) {
 		db.run(`ALTER TABLE eval_results ADD COLUMN time_to_first_token_ms REAL`);
 	}
+}
+
+function migrateToV5(db: LLMBenchDB) {
+	// V5 adds trial_index to eval_results for multi-trial (pass@k) runs,
+	// updates idx_eval_results_unique to include trial_index, and adds
+	// query indexes on eval_runs (project_id+created_at, created_at, status).
+	if (!columnExists(db, "eval_results", "trial_index")) {
+		db.run(`ALTER TABLE eval_results ADD COLUMN trial_index INTEGER NOT NULL DEFAULT 0`);
+	}
+	db.run(`DROP INDEX IF EXISTS idx_eval_results_unique`);
+	createIndexes(db);
+	createUniqueIndexes(db);
 }
