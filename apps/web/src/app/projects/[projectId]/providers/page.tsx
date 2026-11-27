@@ -237,7 +237,7 @@ export default function ProvidersPage({ params }: { params: Promise<{ projectId:
 					}
 				}}
 				title="Delete Provider"
-				description="This will delete the provider config from this project. Existing run results are not deleted."
+				description="This will permanently delete this provider and all of its associated evaluation results and cost records."
 				onConfirm={() => {
 					if (deleteProviderId) deleteMutation.mutate(deleteProviderId);
 				}}
