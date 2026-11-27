@@ -1,6 +1,7 @@
 import type {
 	ChatMessage,
 	ProviderConfig,
+	ProviderGenerateOptions,
 	ProviderResponse,
 	TokenUsage,
 	ToolCall,
@@ -19,7 +20,7 @@ export class OllamaProvider extends BaseProvider {
 
 	async generate(
 		input: string | ChatMessage[],
-		overrides?: Partial<ProviderConfig>,
+		overrides?: ProviderGenerateOptions,
 	): Promise<ProviderResponse> {
 		const cfg = this.mergeConfig(overrides);
 
@@ -51,21 +52,18 @@ export class OllamaProvider extends BaseProvider {
 			const response = await fetch(`${this.baseUrl}/api/chat`, {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
-				signal: this.createTimeoutSignal(cfg.timeoutMs),
+				signal: this.buildRequestSignal(cfg.timeoutMs, overrides?.signal),
 				body: JSON.stringify(requestBody),
+				redirect: "error",
 			});
+
+			if (!response.ok) {
+				const errorMsg = await this.parseErrorBody(response);
+				throw this.createHttpProviderError(response, errorMsg);
+			}
 
 			const data = (await response.json()) as Record<string, unknown>;
 			const latencyMs = Date.now() - startTime;
-
-			if (!response.ok) {
-				return {
-					output: "",
-					latencyMs,
-					tokenUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
-					error: (data.error as string) || `HTTP ${response.status}`,
-				};
-			}
 
 			const message = data.message as Record<string, unknown> | undefined;
 			const textContent = (message?.content as string) ?? "";
@@ -101,6 +99,7 @@ export class OllamaProvider extends BaseProvider {
 				toolCalls,
 			};
 		} catch (error) {
+			this.rethrowOperationalError(error, cfg.timeoutMs, overrides?.signal);
 			const latencyMs = Date.now() - startTime;
 			return {
 				output: "",
@@ -114,7 +113,7 @@ export class OllamaProvider extends BaseProvider {
 	private async generateStreaming(
 		input: string | ChatMessage[],
 		cfg: ProviderConfig,
-		overrides?: Partial<ProviderConfig>,
+		overrides?: ProviderGenerateOptions,
 	): Promise<ProviderResponse> {
 		const startTime = Date.now();
 		let timeToFirstTokenMs: number | undefined;
@@ -142,18 +141,14 @@ export class OllamaProvider extends BaseProvider {
 			const response = await fetch(`${this.baseUrl}/api/chat`, {
 				method: "POST",
 				headers: { "Content-Type": "application/json" },
-				signal: this.createTimeoutSignal(cfg.timeoutMs),
+				signal: this.buildRequestSignal(cfg.timeoutMs, overrides?.signal),
 				body: JSON.stringify(requestBody),
+				redirect: "error",
 			});
 
 			if (!response.ok) {
-				const data = (await response.json()) as Record<string, unknown>;
-				return {
-					output: "",
-					latencyMs: Date.now() - startTime,
-					tokenUsage,
-					error: (data.error as string) || `HTTP ${response.status}`,
-				};
+				const errorMsg = await this.parseErrorBody(response);
+				throw this.createHttpProviderError(response, errorMsg);
 			}
 
 			if (!response.body) {
@@ -198,6 +193,7 @@ export class OllamaProvider extends BaseProvider {
 				tokenUsage,
 			};
 		} catch (error) {
+			this.rethrowOperationalError(error, cfg.timeoutMs, overrides?.signal);
 			return {
 				output: chunks.join(""),
 				latencyMs: Date.now() - startTime,
