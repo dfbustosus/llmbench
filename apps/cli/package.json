@@ -51,7 +51,6 @@
 		"chalk": "^5.4.1",
 		"cli-table3": "^0.6.5",
 		"commander": "^13.1.0",
-		"nanoid": "^5.1.11",
 		"ora": "^8.2.0"
 	},
 	"devDependencies": {
