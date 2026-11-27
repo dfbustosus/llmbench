@@ -11,6 +11,7 @@ import {
 } from "@llmbench/core";
 import {
 	CostRecordRepository,
+	closeDB,
 	createDB,
 	DatasetRepository,
 	EvalResultRepository,
@@ -19,6 +20,7 @@ import {
 	ProjectRepository,
 	ProviderRepository,
 	ScoreRepository,
+	sanitizeProviderConfig,
 	TestCaseRepository,
 } from "@llmbench/db";
 import type {
@@ -282,50 +284,73 @@ async function runNoSave(
 		}
 		return createScorer(sc, scorerOpts);
 	});
-	const results: EvalResultData[] = [];
-
-	for (const pc of providerConfigs) {
-		if (spinner) spinner.text = `Calling ${pc.name}...`;
-		const provider = providersByName.get(pc.name) ?? createProvider(pc);
-
-		try {
-			const response = await provider.generate(prompt, pc);
-			const costEstimate = costCalculator.calculate(pc.model, pc.type, response.tokenUsage);
-
-			const scores: Array<{ scorer: string; value: number }> = [];
-			if (expected && scorers.length > 0) {
-				for (const scorer of scorers) {
-					const scoreResult = await scorer.score(response.output, expected, prompt);
-					scores.push({ scorer: scorer.type, value: scoreResult.value });
-				}
-			}
-
-			results.push({
-				provider: pc.name,
-				model: pc.model,
-				output: response.output,
-				latencyMs: response.latencyMs,
-				tokens: {
-					input: response.tokenUsage.inputTokens,
-					output: response.tokenUsage.outputTokens,
-					total: response.tokenUsage.totalTokens,
-				},
-				cost: costEstimate.totalCost || null,
-				scores,
-			});
-		} catch (err) {
-			results.push({
-				provider: pc.name,
-				model: pc.model,
-				output: "",
-				latencyMs: 0,
-				tokens: { input: 0, output: 0, total: 0 },
-				cost: null,
-				scores: [],
-				error: err instanceof Error ? err.message : String(err),
-			});
-		}
+	if (spinner) {
+		spinner.text =
+			providerConfigs.length === 1
+				? `Calling ${providerConfigs[0].name}...`
+				: `Calling ${providerConfigs.length} providers...`;
 	}
+
+	const results: EvalResultData[] = await Promise.all(
+		providerConfigs.map(async (pc): Promise<EvalResultData> => {
+			const provider = providersByName.get(pc.name) ?? createProvider(pc);
+
+			try {
+				const response = await provider.generate(prompt, pc);
+				if (response.error) {
+					return {
+						provider: pc.name,
+						model: pc.model,
+						output: "",
+						latencyMs: response.latencyMs,
+						tokens: {
+							input: response.tokenUsage.inputTokens,
+							output: response.tokenUsage.outputTokens,
+							total: response.tokenUsage.totalTokens,
+						},
+						cost: null,
+						scores: [],
+						error: response.error,
+					};
+				}
+
+				const costEstimate = costCalculator.calculate(pc.model, pc.type, response.tokenUsage);
+
+				const scores: Array<{ scorer: string; value: number }> = [];
+				if (scorers.length > 0) {
+					for (const scorer of scorers) {
+						const scoreResult = await scorer.score(response.output, expected ?? "", prompt);
+						scores.push({ scorer: scorer.type, value: scoreResult.value });
+					}
+				}
+
+				return {
+					provider: pc.name,
+					model: pc.model,
+					output: response.output,
+					latencyMs: response.latencyMs,
+					tokens: {
+						input: response.tokenUsage.inputTokens,
+						output: response.tokenUsage.outputTokens,
+						total: response.tokenUsage.totalTokens,
+					},
+					cost: costEstimate.totalCost || null,
+					scores,
+				};
+			} catch (err) {
+				return {
+					provider: pc.name,
+					model: pc.model,
+					output: "",
+					latencyMs: 0,
+					tokens: { input: 0, output: 0, total: 0 },
+					cost: null,
+					scores: [],
+					error: err instanceof Error ? err.message : String(err),
+				};
+			}
+		}),
+	);
 
 	if (spinner) spinner.stop();
 	outputResults(prompt, expected, results, isJson);
@@ -353,146 +378,150 @@ async function runWithSave(
 
 	if (spinner) spinner.text = "Initializing database...";
 	const db = createDB(dbPath);
-	initializeDB(db);
+	try {
+		initializeDB(db);
 
-	const projectRepo = new ProjectRepository(db);
-	const datasetRepo = new DatasetRepository(db);
-	const testCaseRepo = new TestCaseRepository(db);
-	const providerRepo = new ProviderRepository(db);
-	const evalRunRepo = new EvalRunRepository(db);
-	const evalResultRepo = new EvalResultRepository(db);
-	const scoreRepo = new ScoreRepository(db);
-	const costRecordRepo = new CostRecordRepository(db);
+		const projectRepo = new ProjectRepository(db);
+		const datasetRepo = new DatasetRepository(db);
+		const testCaseRepo = new TestCaseRepository(db);
+		const providerRepo = new ProviderRepository(db);
+		const evalRunRepo = new EvalRunRepository(db);
+		const evalResultRepo = new EvalResultRepository(db);
+		const scoreRepo = new ScoreRepository(db);
+		const costRecordRepo = new CostRecordRepository(db);
 
-	// Find-or-create project "quick-eval"
-	const projects = await projectRepo.findAll();
-	let project = projects.find((p) => p.name === "quick-eval");
-	if (!project) {
-		project = await projectRepo.create({
-			name: "quick-eval",
-			description: "Quick inline evaluations",
-		});
-	}
-
-	// Create inline dataset with auto-versioning to avoid unique constraint conflicts
-	if (spinner) spinner.text = "Setting up evaluation...";
-	const existingVersions = await datasetRepo.findByNameInProject(project.id, "ad-hoc");
-	const nextVersion = existingVersions.length > 0 ? existingVersions[0].version + 1 : 1;
-	const dataset = await datasetRepo.create({
-		projectId: project.id,
-		name: "ad-hoc",
-		description: "Inline eval prompt",
-		version: nextVersion,
-	});
-
-	await testCaseRepo.createMany([
-		{
-			datasetId: dataset.id,
-			input: prompt,
-			expected: expected ?? "",
-			orderIndex: 0,
-		},
-	]);
-
-	const testCases = await testCaseRepo.findByDatasetId(dataset.id);
-
-	// Create providers (DB records + live instances)
-	const providerMap = new Map<string, IProvider>();
-	const providersByName = new Map<string, IProvider>();
-	const providerIds: string[] = [];
-	const providerIdToConfig = new Map<string, ProviderConfig>();
-
-	for (const pc of providerConfigs) {
-		const provider = createProvider(pc);
-		providersByName.set(pc.name, provider);
-
-		let providerRecord = await providerRepo.findByProjectAndName(project.id, pc.name);
-		if (!providerRecord) {
-			providerRecord = await providerRepo.create({
-				projectId: project.id,
-				type: pc.type,
-				name: pc.name,
-				model: pc.model,
-				config: pc,
+		// Find-or-create project "quick-eval"
+		const projects = await projectRepo.findAll();
+		let project = projects.find((p) => p.name === "quick-eval");
+		if (!project) {
+			project = await projectRepo.create({
+				name: "quick-eval",
+				description: "Quick inline evaluations",
 			});
 		}
-		providerIds.push(providerRecord.id);
-		providerMap.set(providerRecord.id, provider);
-		providerIdToConfig.set(providerRecord.id, pc);
-	}
 
-	// Create scorers
-	const scorers: IScorer[] = scorerConfigs.map((sc) => {
-		const scorerOpts: CreateScorerOptions = {};
-		const providerName = sc.options?.provider as string | undefined;
-		if (providerName && providersByName.has(providerName)) {
-			scorerOpts.provider = providersByName.get(providerName);
-		} else if (providersByName.size > 0) {
-			scorerOpts.provider = providersByName.values().next().value;
-		}
-		return createScorer(sc, scorerOpts);
-	});
-
-	// Create eval run
-	if (spinner) spinner.text = "Running evaluation...";
-	const run = await evalRunRepo.create({
-		projectId: project.id,
-		datasetId: dataset.id,
-		config: {
-			providerIds,
-			scorerConfigs,
-			concurrency: 1,
-			maxRetries: 3,
-			timeoutMs: 30000,
-		},
-		totalCases: testCases.length * providerIds.length,
-		datasetVersion: dataset.version,
-	});
-
-	// Execute
-	const engine = new EvaluationEngine({
-		providers: providerMap,
-		scorers,
-		evalRunRepo,
-		evalResultRepo,
-		scoreRepo,
-		costRecordRepo,
-		costCalculator: new CostCalculator(),
-	});
-
-	await engine.execute(run, testCases);
-
-	// Collect results (single batch query — no N+1)
-	const evalResults = await evalResultRepo.findByRunId(run.id);
-	const allScoresByResult = await scoreRepo.findByRunId(run.id);
-	const results: EvalResultData[] = [];
-
-	for (const result of evalResults) {
-		const resultScores = allScoresByResult[result.id] ?? [];
-		const pc = providerIdToConfig.get(result.providerId);
-		if (!pc) {
-			throw new Error(`Unknown provider ID in result: ${result.providerId}`);
-		}
-
-		results.push({
-			provider: pc.name,
-			model: pc.model,
-			output: result.output,
-			latencyMs: result.latencyMs,
-			tokens: {
-				input: result.tokenUsage?.inputTokens ?? 0,
-				output: result.tokenUsage?.outputTokens ?? 0,
-				total: result.tokenUsage?.totalTokens ?? 0,
-			},
-			cost: result.cost ?? null,
-			scores: resultScores.map((s) => ({ scorer: s.scorerType, value: s.value })),
-			error: result.error ?? undefined,
+		// Create inline dataset with auto-versioning to avoid unique constraint conflicts
+		if (spinner) spinner.text = "Setting up evaluation...";
+		const existingVersions = await datasetRepo.findByNameInProject(project.id, "ad-hoc");
+		const nextVersion = existingVersions.length > 0 ? existingVersions[0].version + 1 : 1;
+		const dataset = await datasetRepo.create({
+			projectId: project.id,
+			name: "ad-hoc",
+			description: "Inline eval prompt",
+			version: nextVersion,
 		});
-	}
 
-	if (spinner) spinner.succeed("Evaluation complete!");
-	outputResults(prompt, expected, results, isJson);
-	return { prompt, expected, results };
+		await testCaseRepo.createMany([
+			{
+				datasetId: dataset.id,
+				input: prompt,
+				expected: expected ?? "",
+				orderIndex: 0,
+			},
+		]);
+
+		const testCases = await testCaseRepo.findByDatasetId(dataset.id);
+
+		// Create providers (DB records + live instances)
+		const providerMap = new Map<string, IProvider>();
+		const providersByName = new Map<string, IProvider>();
+		const providerIds: string[] = [];
+		const providerIdToConfig = new Map<string, ProviderConfig>();
+
+		for (const pc of providerConfigs) {
+			const provider = createProvider(pc);
+			providersByName.set(pc.name, provider);
+
+			let providerRecord = await providerRepo.findByProjectAndName(project.id, pc.name);
+			if (!providerRecord) {
+				providerRecord = await providerRepo.create({
+					projectId: project.id,
+					type: pc.type,
+					name: pc.name,
+					model: pc.model,
+					config: sanitizeProviderConfig(pc),
+				});
+			}
+			providerIds.push(providerRecord.id);
+			providerMap.set(providerRecord.id, provider);
+			providerIdToConfig.set(providerRecord.id, pc);
+		}
+
+		// Create scorers
+		const scorers: IScorer[] = scorerConfigs.map((sc) => {
+			const scorerOpts: CreateScorerOptions = {};
+			const providerName = sc.options?.provider as string | undefined;
+			if (providerName && providersByName.has(providerName)) {
+				scorerOpts.provider = providersByName.get(providerName);
+			} else if (providersByName.size > 0) {
+				scorerOpts.provider = providersByName.values().next().value;
+			}
+			return createScorer(sc, scorerOpts);
+		});
+
+		// Create eval run
+		if (spinner) spinner.text = "Running evaluation...";
+		const run = await evalRunRepo.create({
+			projectId: project.id,
+			datasetId: dataset.id,
+			config: {
+				providerIds,
+				scorerConfigs,
+				concurrency: 1,
+				maxRetries: 3,
+				timeoutMs: 30000,
+			},
+			totalCases: testCases.length * providerIds.length,
+			datasetVersion: dataset.version,
+		});
+
+		// Execute
+		const engine = new EvaluationEngine({
+			providers: providerMap,
+			scorers,
+			evalRunRepo,
+			evalResultRepo,
+			scoreRepo,
+			costRecordRepo,
+			costCalculator: new CostCalculator(),
+		});
+
+		await engine.execute(run, testCases);
+
+		// Collect results (single batch query — no N+1)
+		const evalResults = await evalResultRepo.findByRunId(run.id);
+		const allScoresByResult = await scoreRepo.findByRunId(run.id);
+		const results: EvalResultData[] = [];
+
+		for (const result of evalResults) {
+			const resultScores = allScoresByResult[result.id] ?? [];
+			const pc = providerIdToConfig.get(result.providerId);
+			if (!pc) {
+				throw new Error(`Unknown provider ID in result: ${result.providerId}`);
+			}
+
+			results.push({
+				provider: pc.name,
+				model: pc.model,
+				output: result.output,
+				latencyMs: result.latencyMs,
+				tokens: {
+					input: result.tokenUsage?.inputTokens ?? 0,
+					output: result.tokenUsage?.outputTokens ?? 0,
+					total: result.tokenUsage?.totalTokens ?? 0,
+				},
+				cost: result.cost ?? null,
+				scores: resultScores.map((s) => ({ scorer: s.scorerType, value: s.value })),
+				error: result.error ?? undefined,
+			});
+		}
+
+		if (spinner) spinner.succeed("Evaluation complete!");
+		outputResults(prompt, expected, results, isJson);
+		return { prompt, expected, results };
+	} finally {
+		closeDB(db);
+	}
 }
 
 function outputResults(
